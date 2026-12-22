@@ -84,6 +84,9 @@ async function listForUser(userId) {
       "WHERE cm.UserID = ? AND cm.status = 'active' ORDER BY cm.created_at ASC, cm.id ASC",
       [userId]);
   });
+  // Split-meter classification (MeterSplitStatus; absent = STANDARD).
+  var classes = await require('../splitMeter/splitMeterService').classMap(rows.map(function(r) { return String(r.DRN); }))
+    .catch(function(err) { if (err.code !== 'ER_NO_SUCH_TABLE') throw err; return {}; });
   return rows.map(function(r) {
     var address = [r.HouseNumber, r.StreetName, r.City]
       .filter(function(p) { return p && p !== 'not defined'; }).join(' ');
@@ -97,6 +100,7 @@ async function listForUser(userId) {
       linkedVia: r.verified_via,
       linkedAt: r.linked_at,
       lastSeen: r.last_seen || null,
+      meterClass: classes[String(r.DRN)] || 'STANDARD',
     };
   });
 }

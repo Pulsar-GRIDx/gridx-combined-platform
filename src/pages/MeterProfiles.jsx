@@ -109,6 +109,31 @@ export default function MeterProfiles() {
       ),
     },
     {
+      field: "meterClass",
+      headerName: "Type",
+      flex: 0.1,
+      minWidth: 120,
+      renderCell: ({ value, row }) => {
+        const split = value === "SPLIT";
+        return (
+          <Tooltip title={split ? `Split meter: Indoor + Outdoor unit linked by PLC${row.provisioned === false ? " (reporting, not commissioned)" : ""}` : "Standard meter"}>
+            <Chip
+              label={split ? (row.provisioned === false ? "SPLIT · NEW" : "SPLIT METER") : "STANDARD"}
+              size="small"
+              sx={{
+                fontWeight: 700,
+                fontSize: "11px",
+                letterSpacing: "0.5px",
+                backgroundColor: split ? "#e08a2e22" : "transparent",
+                color: split ? "#e08a2e" : colors.grey[300],
+                border: `1px solid ${split ? "#e08a2e" : colors.grey[600]}66`,
+              }}
+            />
+          </Tooltip>
+        );
+      },
+    },
+    {
       field: "customerName",
       headerName: "Customer",
       flex: 0.14,

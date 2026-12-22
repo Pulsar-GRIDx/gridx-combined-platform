@@ -50,6 +50,7 @@ const CACHE_TTL = {
   '/meters-information': 30000,
   '/meters-information-basic': 30000,
   '/meters-list': 30000,
+  '/split-meter': 15000,
   '/meter-summary': 30000,
   '/activeInactiveMeters': 30000,
   '/totalMeters': 60000,
@@ -466,6 +467,15 @@ export const meterHealthAPI = {
   getLatest: (drn) => get(`/mqtt/meter-health/${drn}`),
   getHistory: (drn, limit = 72) => get(`/mqtt/meter-health/${drn}/history?limit=${limit}`),
   getAllSummary: () => get('/mqtt/meters-health-summary'),
+};
+
+// ===== SPLIT METER (Indoor + Outdoor unit over PLC; reported by the Indoor Unit over GPRS) =====
+export const splitMeterAPI = {
+  list: () => get('/split-meter'),
+  get: (drn) => get(`/split-meter/${drn}`),
+  events: (drn, limit = 50) => get(`/split-meter/${drn}/events?limit=${limit}`),
+  summary: (drn) => get(`/split-meter/${drn}/summary`),
+  classify: (drn, meterClass) => post(`/split-meter/${drn}/classification`, { meterClass }),
 };
 
 // ===== RELAY EVENTS (from MQTT relay_log) =====

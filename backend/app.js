@@ -129,6 +129,8 @@ const hwRegistrationLimiter = rateLimit({
 // closed until it has run. Set RUN_MIGRATIONS_ON_START=false to run it by
 // hand instead (node migrations/20261029_customer_meters.js).
 if (process.env.RUN_MIGRATIONS_ON_START !== 'false') {
+  require('./migrations/20261222_split_meter').migrate(require('./config/db'))
+    .catch(function(e) { console.error('[migrate:split_meter] FAILED:', e.message); });
   require('./migrations/20261029_customer_meters').migrate(require('./config/db'))
     .then(function(r) { console.log('[migrate:customer_meters] ok', JSON.stringify({ created: r.created, backfilled: r.backfilled, foreignKeys: r.foreignKeys, skippedForeignKeys: r.skippedForeignKeys, unmatchedLegacyUsers: r.unmatchedLegacyUsers.length })); })
     .catch(function(e) { console.error('[migrate:customer_meters] FAILED:', e.message); });
@@ -231,10 +233,18 @@ apiRouter.get('/meters-list', authenticateToken, (req, res) => {
         ...m,
         status: m.mainsState === '1' ? 'Online' : 'Offline',
       }));
-      res.json({ success: true, data });
+      // Split-meter classification; uncommissioned split meters are appended.
+      require('./splitMeter/splitMeterService').decorateList(data, (drn) => ({ id: drn, drn, meterNo: drn,
+        customerName: '(not commissioned)', area: null, suburb: null, street: null, simNumber: null, transformer: null,
+        tariffType: null, mainsState: '0', status: 'Offline' }))
+        .then((d) => res.json({ success: true, data: d }), (e) => res.status(500).json({ error: e.message }));
     }
   );
 });
+
+// Split meters (Indoor + Outdoor unit over PLC): classification and status.
+const splitMeterRoutes = require('./splitMeter/splitMeterRoutes');
+apiRouter.use('/split-meter', authenticateToken, splitMeterRoutes.platform);
 
 // Mount all API routes under /cb prefix
 // Local HSM agent channel. Mounted ahead of apiRouter so the agent's long-poll
@@ -256,6 +266,7 @@ app.use('/createMeterToken', hwMeterTokenRoutes);
 app.use('/meterPower', hwMeterPowerRoutes);
 app.use('/meterEnergy', hwMeterEnergyRoutes);
 app.use('/meterCellNetwork', hwMeterCellNetworkRoutes);
+app.use('/meterSplitStatus', splitMeterRoutes.hardware);
 app.use('/meterLoadControl', hwMeterLoadControlRoutes);
 app.use('/meterSTSTokesInfo', hwMeterSTSTokesInfoRoutes);
 app.use('/meterSendSTSToken', hwMeterSendSTSTokenRoutes);

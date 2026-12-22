@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { useParams, Link as RouterLink } from "react-router-dom";
+import SplitMeterPanel from "../components/SplitMeterPanel";
 import {
   Box,
   Typography,
@@ -1287,6 +1288,8 @@ export default function MeterProfile() {
     return (
       <Box m="20px">
         <Header title="METER NOT FOUND" subtitle={`DRN: ${drn}`} />
+        {/* a split meter can report before it is commissioned */}
+        <SplitMeterPanel drn={drn} />
         <Typography color={colors.grey[100]}>
           No meter found with that DRN.
         </Typography>
@@ -1318,6 +1321,9 @@ export default function MeterProfile() {
       >
         Back to Meters
       </Button>
+
+      {/* ---- Split meter: Indoor / Outdoor / PLC / GSM (only for split meters) ---- */}
+      <SplitMeterPanel drn={drn} />
 
       {/* ---- Header bar ---- */}
       <Box

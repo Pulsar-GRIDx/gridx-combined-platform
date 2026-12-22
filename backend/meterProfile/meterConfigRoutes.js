@@ -152,7 +152,12 @@ router.get("/meter-profiles", (req, res) => {
       selfRegistered: m.registrationStatus === "active",
       registrationComplete: m.commissioned === 1 && m.registrationStatus === "active" ? true : false,
     }));
-    res.json({ success: true, data });
+    // Split-meter classification; uncommissioned split meters are appended.
+    require("../splitMeter/splitMeterService").decorateList(data, (drn) => ({ id: drn, drn, customerName: "(not commissioned)",
+      area: null, suburb: null, street: null, simNumber: null, tariffType: null, transformer: null, kWh: 0, tamperState: 0,
+      mainsState: "0", authorizedCount: 0, commissioned: 0, commissionStatus: "N/A", registrationStatus: "unregistered",
+      hasAppUser: 0, status: "Offline", security: "Secure", location: "-", selfRegistered: false, registrationComplete: false }))
+      .then((d) => res.json({ success: true, data: d }), (e) => res.status(500).json({ error: e.message }));
   });
 });
 module.exports = router;

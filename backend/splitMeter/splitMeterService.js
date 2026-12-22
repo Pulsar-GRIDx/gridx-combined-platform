@@ -1,0 +1,298 @@
+// Split-meter status: ingestion of the Indoor Unit's report and the read
+// models used by the web interface, the Maintenance app and the customer app.
+// Tables: migrations/20261222_split_meter.js. Report format: docs/split-meter-api.md.
+const db = require('../config/db');
+
+const DRN_RE = /^\d{13}$/;
+const CLASSES = ['SPLIT', 'STANDARD'];
+// Indoor Unit (IN-2.5.0) reports every 600 s by default (CLOUD PERIOD, min 120 s)
+// and 20 s after events; 3 missed reports = offline.
+const INDOOR_ONLINE_S = 31 * 60;
+// Outdoor values older than this are not copied into the reading tables.
+const OUTDOOR_FRESH_S = 10 * 60;
+
+function q(sql, params) {
+  return new Promise((resolve, reject) => db.query(sql, params || [], (e, r) => (e ? reject(e) : resolve(r))));
+}
+
+// ── input normalisation (the report comes from a device over GPRS) ──────────
+function str(v, max) {
+  if (v === undefined || v === null) return null;
+  const s = String(v).replace(/[\u0000-\u001f]/g, ' ').trim();
+  return s ? s.slice(0, max) : null;
+}
+function num(v, min, max) {
+  const n = Number(v);
+  if (v === undefined || v === null || v === '' || !Number.isFinite(n)) return null;
+  return Math.min(Math.max(n, min), max);
+}
+function flag(v) {
+  if (v === undefined || v === null) return null;
+  return v === true || v === 1 || v === '1' ? 1 : 0;
+}
+function digits(v, min, max) {
+  const s = str(v, max);
+  return s && new RegExp('^\\d{' + min + ',' + max + '}$').test(s) ? s : null;
+}
+
+function normalise(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('report must be a JSON object');
+  if (Number(body.v) !== 1) throw badRequest('unsupported report version');
+  const cls = str(body.cls, 16);
+  if (cls && !CLASSES.includes(cls)) throw badRequest('unknown meter class');
+  const ind = body.in || {}, out = body.out || {}, plc = body.plc || {}, gsm = body.gsm || {}, sts = body.sts || {}, gey = body.geyser || {};
+  const outAge = num(out.age, 0, 10 * 365 * 86400);
+  const src = str(out.src, 12);
+  const r = {
+    meter_class: cls || 'SPLIT',
+    ts: num(body.ts, 0, 4102444800) || 0,
+    indoor_serial: str(ind.sn, 32), indoor_device_id: str(ind.id, 16), indoor_fw: str(ind.fw, 40),
+    indoor_hw: str(ind.hw, 40), indoor_uptime_s: num(ind.up, 0, 4294967295),
+    outdoor_serial: str(out.sn, 32), outdoor_device_id: str(out.id, 16), outdoor_fw: str(out.fw, 40),
+    outdoor_hw: str(out.hw, 40), outdoor_age_s: outAge, outdoor_data_source: src,
+    pair_id: str(plc.pair, 8), pair_commissioned: flag(plc.com), plc_state: str(plc.st, 24),
+    plc_session_up: flag(plc.ses), plc_mains_tx: flag(plc.tx), plc_sessions: num(plc.n, 0, 4294967295),
+    plc_losses: num(plc.loss, 0, 4294967295), plc_last_rx_s: num(plc.rx, -1, 2147483647),
+    credit_kwh: num(out.cr, -99999999, 99999999), credit_valid: flag(out.crv), credit_age_s: num(out.cra, -1, 2147483647),
+    load_on: flag(out.ld), load_cmd: flag(out.lc), meter_state: str(out.ms, 24), prepaid_state: str(out.ps, 24),
+    voltage: num(out.v, 0, 999), current_a: num(out.i, 0, 9999), power_w: num(out.p, -999999, 999999),
+    apparent_va: num(out.va, 0, 999999), power_factor: num(out.pf, -1, 1), energy_kwh: num(out.e, 0, 99999999999),
+    gsm_state: str(gsm.st, 32), sim_state: str(gsm.sim, 24), iccid: digits(gsm.iccid, 18, 22), imei: digits(gsm.imei, 14, 17),
+    operator_name: str(gsm.op, 32), csq: num(gsm.csq, 0, 99), creg: num(gsm.creg, -1, 10), gprs: flag(gsm.gprs),
+    sim_phone: str(gsm.ph, 20),
+    last_token_result: str(sts.res, 64), last_token_channel: str(sts.ch, 12), last_token_age_s: num(sts.age, 0, 4294967295),
+    geyser_on: flag(gey.on), geyser_ctl: flag(gey.ctl),
+    events: (Array.isArray(body.ev) ? body.ev : []).slice(0, 10).map((e) => ({
+      type: str(Array.isArray(e) ? e[0] : e && e.t, 32), detail: str(Array.isArray(e) ? e[1] : e && e.d, 255),
+    })).filter((e) => e.type && /^[a-z_]+$/.test(e.type)),
+  };
+  return r;
+}
+
+function badRequest(msg) { const e = new Error(msg); e.status = 400; return e; }
+
+// ── ingestion ───────────────────────────────────────────────────────────────
+const lastIngest = new Map();
+const MIN_INTERVAL_MS = 15000;
+
+async function ingestReport(drn, body, verified, models) {
+  if (!DRN_RE.test(String(drn))) throw badRequest('DRN must be 13 digits');
+  const r = normalise(body);
+  const now = Date.now();
+  if (lastIngest.has(drn) && now - lastIngest.get(drn) < MIN_INTERVAL_MS) {
+    const e = new Error('report rate limit'); e.status = 429; throw e;
+  }
+  lastIngest.set(drn, now);
+
+  const prev = (await q('SELECT * FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0] || null;
+  const json = JSON.stringify(body).slice(0, 8000);
+  const outdoorReport = r.outdoor_age_s !== null && r.outdoor_data_source && r.outdoor_data_source !== 'NONE'
+    ? new Date(now - r.outdoor_age_s * 1000) : null;
+  const tokenAt = r.last_token_result && r.last_token_age_s !== null ? new Date(now - r.last_token_age_s * 1000) : null;
+
+  const cols = {
+    identity_verified: verified ? 1 : 0,
+    indoor_serial: r.indoor_serial, indoor_device_id: r.indoor_device_id, indoor_fw: r.indoor_fw, indoor_hw: r.indoor_hw,
+    indoor_uptime_s: r.indoor_uptime_s, indoor_last_seen: new Date(now),
+    outdoor_serial: r.outdoor_serial, outdoor_device_id: r.outdoor_device_id, outdoor_fw: r.outdoor_fw, outdoor_hw: r.outdoor_hw,
+    outdoor_last_report: outdoorReport, outdoor_data_source: r.outdoor_data_source,
+    pair_id: r.pair_id, pair_commissioned: r.pair_commissioned, plc_state: r.plc_state, plc_session_up: r.plc_session_up,
+    plc_mains_tx: r.plc_mains_tx, plc_sessions: r.plc_sessions, plc_losses: r.plc_losses, plc_last_rx_s: r.plc_last_rx_s,
+    credit_kwh: r.credit_kwh, credit_valid: r.credit_valid, credit_age_s: r.credit_age_s, load_on: r.load_on,
+    meter_state: r.meter_state, prepaid_state: r.prepaid_state, voltage: r.voltage, current_a: r.current_a,
+    power_w: r.power_w, energy_kwh: r.energy_kwh,
+    gsm_state: r.gsm_state, sim_state: r.sim_state, iccid: r.iccid, imei: r.imei, operator_name: r.operator_name,
+    csq: r.csq, creg: r.creg, gprs: r.gprs, sim_phone: r.sim_phone, last_report_json: json,
+  };
+  if (tokenAt) Object.assign(cols, { last_token_result: r.last_token_result, last_token_channel: r.last_token_channel, last_token_at: tokenAt });
+  // Keep the last known Outdoor identity when this report has none (link down).
+  for (const k of ['outdoor_serial', 'outdoor_device_id', 'outdoor_fw', 'outdoor_hw', 'outdoor_last_report', 'pair_id']) {
+    if (cols[k] === null && prev) delete cols[k];
+  }
+  // The meter reports its own class; an explicit classification by staff wins.
+  const keys = Object.keys(cols);
+  const insertCols = ['DRN', 'meter_class'].concat(keys, ['report_count']);
+  const values = [drn, r.meter_class].concat(keys.map((k) => cols[k]), [1]);
+  await q('INSERT INTO MeterSplitStatus (' + insertCols.join(', ') + ') VALUES (' + insertCols.map(() => '?').join(', ') + ') ' +
+    'ON DUPLICATE KEY UPDATE ' + keys.map((k) => k + ' = VALUES(' + k + ')').join(', ') +
+    ', meter_class = IF(classified_by IS NULL, VALUES(meter_class), meter_class), report_count = report_count + 1', values);
+
+  await q("INSERT INTO MeterLastSeen (DRN, last_seen, last_topic, message_count) VALUES (?, NOW(), 'split_status', 1) " +
+    "ON DUPLICATE KEY UPDATE last_seen = NOW(), last_topic = 'split_status', message_count = message_count + 1", [drn]);
+
+  // communication log: transitions + the meter's own events
+  const events = [];
+  if (!prev) events.push(['registered', 'first split-meter report (' + (r.indoor_fw || '?') + ', identity ' + (verified ? 'verified' : 'unverified') + ')']);
+  else {
+    if (r.plc_session_up !== null && prev.plc_session_up !== null && Number(prev.plc_session_up) !== r.plc_session_up)
+      events.push(['plc_link', 'PLC session ' + (r.plc_session_up ? 'UP' : 'DOWN') + ' (' + (r.plc_state || '?') + ')']);
+    if (r.gsm_state && prev.gsm_state && prev.gsm_state !== r.gsm_state)
+      events.push(['gsm', 'GSM ' + prev.gsm_state + ' -> ' + r.gsm_state]);
+    if (r.indoor_fw && prev.indoor_fw && prev.indoor_fw !== r.indoor_fw) events.push(['firmware', 'Indoor firmware ' + prev.indoor_fw + ' -> ' + r.indoor_fw]);
+    if (r.outdoor_fw && prev.outdoor_fw && prev.outdoor_fw !== r.outdoor_fw) events.push(['firmware', 'Outdoor firmware ' + prev.outdoor_fw + ' -> ' + r.outdoor_fw]);
+    if (Number(prev.identity_verified) !== (verified ? 1 : 0)) events.push(['identity', verified ? 'meter identity verified (signed registration)' : 'meter identity NOT verified']);
+  }
+  for (const e of r.events) events.push([e.type, e.detail]);
+  for (const [t, d] of events) await q('INSERT INTO MeterSplitEvents (DRN, event_type, detail) VALUES (?, ?, ?)', [drn, t, d]);
+
+  // Readings into the existing tables, only when they are real and current:
+  // received over the physical PLC link and not older than OUTDOOR_FRESH_S.
+  const fresh = r.outdoor_data_source === 'PLC' && r.outdoor_age_s !== null && r.outdoor_age_s <= OUTDOOR_FRESH_S;
+  const rt = r.ts || Math.floor(now / 1000);
+  const writes = [];
+  if (models) {
+    if (fresh && r.voltage !== null) writes.push(['MeteringPower', models.power, [r.current_a, r.voltage, r.power_w, null, r.apparent_va, null, null, r.power_factor, rt, 0]]);
+    if (fresh && r.credit_valid && r.credit_kwh !== null)
+      writes.push(['MeterCumulativeEnergyUsage', models.energy, [r.energy_kwh !== null ? Math.round(r.energy_kwh * 1000) : null, 0, r.credit_kwh, 0, 0, 0, rt, 0]]);
+    if (fresh && r.load_on !== null) writes.push(['MeterLoadControl', models.load, [r.geyser_on || 0, r.geyser_ctl || 0, r.load_on, r.load_cmd !== null ? r.load_cmd : r.load_on]]);
+    if (r.gsm_state && r.csq !== null) writes.push(['MeterCellularNetworkProperties', models.cell, [r.csq, r.operator_name, r.sim_phone, r.imei, rt]]);
+  }
+  const written = [];
+  for (const [table, Model, arr] of writes) {
+    try {
+      await new Promise((resolve, reject) => Model.create(new Model(drn, arr), (e) => (e ? reject(e) : resolve())));
+      written.push(table);
+    } catch (e) {
+      console.error('[split-meter] %s insert for %s failed: %s', table, drn, e.message);
+    }
+  }
+  return { created: !prev, events: events.length, readings: written, outdoorFresh: fresh };
+}
+
+// ── read models ─────────────────────────────────────────────────────────────
+function ageS(d) { return d ? Math.max(0, Math.round((Date.now() - new Date(d).getTime()) / 1000)) : null; }
+
+function view(row, provisioned) {
+  if (!row) return null;
+  const indoorAge = ageS(row.indoor_last_seen);
+  const indoorOnline = indoorAge !== null && indoorAge <= INDOOR_ONLINE_S;
+  const outdoorAge = ageS(row.outdoor_last_report);
+  return {
+    drn: row.DRN,
+    meterClass: row.meter_class,
+    classifiedBy: row.classified_by || null,
+    classifiedAt: row.classified_at || null,
+    provisioned: provisioned === undefined ? undefined : !!provisioned,
+    identityVerified: !!row.identity_verified,
+    lastCommunication: row.indoor_last_seen,
+    lastCommunicationAgeS: indoorAge,
+    reportCount: row.report_count,
+    indoor: {
+      online: indoorOnline, serial: row.indoor_serial, deviceId: row.indoor_device_id, firmware: row.indoor_fw,
+      hardware: row.indoor_hw, uptimeS: row.indoor_uptime_s, lastSeen: row.indoor_last_seen,
+    },
+    outdoor: {
+      // The Outdoor Unit has no modem: it is "online" when the Indoor Unit is
+      // online and has an authenticated PLC session to it.
+      online: indoorOnline && !!row.plc_session_up,
+      serial: row.outdoor_serial, deviceId: row.outdoor_device_id, firmware: row.outdoor_fw, hardware: row.outdoor_hw,
+      lastReport: row.outdoor_last_report, lastReportAgeS: outdoorAge, dataSource: row.outdoor_data_source,
+    },
+    plc: {
+      state: row.plc_state, sessionUp: row.plc_session_up === null ? null : !!row.plc_session_up,
+      mainsTxEnabled: row.plc_mains_tx === null ? null : !!row.plc_mains_tx,
+      pairId: row.pair_id, paired: row.pair_commissioned === null ? null : !!row.pair_commissioned,
+      sessions: row.plc_sessions, losses: row.plc_losses, lastRxS: row.plc_last_rx_s,
+    },
+    gsm: {
+      state: row.gsm_state, registered: row.creg === 1 || row.creg === 5, roaming: row.creg === 5,
+      simState: row.sim_state, iccid: row.iccid, imei: row.imei, operator: row.operator_name,
+      csq: row.csq, signalDbm: row.csq !== null && row.csq <= 31 ? -113 + 2 * row.csq : null,
+      gprs: row.gprs === null ? null : !!row.gprs, simPhone: row.sim_phone,
+    },
+    credit: {
+      kwh: row.credit_kwh === null ? null : Number(row.credit_kwh), valid: !!row.credit_valid, ageS: row.credit_age_s,
+    },
+    metering: {
+      loadOn: row.load_on === null ? null : !!row.load_on, meterState: row.meter_state, prepaidState: row.prepaid_state,
+      voltage: row.voltage === null ? null : Number(row.voltage), currentA: row.current_a === null ? null : Number(row.current_a),
+      powerW: row.power_w === null ? null : Number(row.power_w), energyKwh: row.energy_kwh === null ? null : Number(row.energy_kwh),
+    },
+    lastToken: row.last_token_result ? { result: row.last_token_result, channel: row.last_token_channel, at: row.last_token_at } : null,
+  };
+}
+
+async function getDetail(drn) {
+  const row = (await q('SELECT * FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0];
+  if (!row) return null;
+  const prov = await q('SELECT DRN, CONCAT_WS(\' \', Name, Surname) AS customerName, City, SIMNumber FROM MeterProfileReal WHERE DRN = ?', [drn]);
+  const v = view(row, prov.length > 0);
+  v.customerName = prov.length ? prov[0].customerName : null;
+  v.area = prov.length ? prov[0].City : null;
+  return v;
+}
+
+// Customer-facing subset: no serials, keys, ICCID/IMEI or commissioning data.
+async function getSummary(drn) {
+  const row = (await q('SELECT * FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0];
+  if (!row) return { drn: drn, meterClass: 'STANDARD' };
+  const v = view(row);
+  return {
+    drn: drn,
+    meterClass: v.meterClass,
+    lastCommunication: v.lastCommunication,
+    lastCommunicationAgeS: v.lastCommunicationAgeS,
+    indoorOnline: v.indoor.online,
+    outdoorLinked: v.outdoor.online,
+    gsmRegistered: v.gsm.registered,
+    signalDbm: v.gsm.signalDbm,
+    credit: v.credit,
+    loadOn: v.metering.loadOn,
+    powerW: v.metering.powerW,
+    lastToken: v.lastToken ? { result: v.lastToken.result, channel: v.lastToken.channel, at: v.lastToken.at } : null,
+  };
+}
+
+async function list() {
+  const rows = await q('SELECT s.*, (p.DRN IS NOT NULL) AS provisioned FROM MeterSplitStatus s LEFT JOIN MeterProfileReal p ON p.DRN = s.DRN ORDER BY s.DRN');
+  return rows.map((r) => view(r, r.provisioned));
+}
+
+async function events(drn, limit) {
+  const n = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 500);
+  return q('SELECT id, event_type AS type, detail, source, created_at AS at FROM MeterSplitEvents WHERE DRN = ? ORDER BY id DESC LIMIT ' + n, [drn]);
+}
+
+async function classify(drn, meterClass, actor) {
+  if (!DRN_RE.test(String(drn))) throw badRequest('DRN must be 13 digits');
+  if (!CLASSES.includes(meterClass)) throw badRequest('meterClass must be SPLIT or STANDARD');
+  await q('INSERT INTO MeterSplitStatus (DRN, meter_class, classified_by, classified_at) VALUES (?, ?, ?, NOW()) ' +
+    'ON DUPLICATE KEY UPDATE meter_class = VALUES(meter_class), classified_by = VALUES(classified_by), classified_at = NOW()',
+  [drn, meterClass, actor]);
+  await q("INSERT INTO MeterSplitEvents (DRN, event_type, detail, source) VALUES (?, 'classification', ?, 'staff')",
+    [drn, 'classified ' + meterClass + ' by ' + actor]);
+  return getDetail(drn);
+}
+
+// List endpoints: add meterClass/provisioned to each row (absent = STANDARD)
+// and append split meters that report but are not commissioned in
+// MeterProfileReal (built by makeRow(drn, meterClass)), so they can be found.
+async function decorateList(data, makeRow) {
+  let split = [];
+  try {
+    split = await q('SELECT s.DRN, s.meter_class, (p.DRN IS NOT NULL) AS provisioned FROM MeterSplitStatus s LEFT JOIN MeterProfileReal p ON p.DRN = s.DRN');
+  } catch (e) {
+    if (e.code !== 'ER_NO_SUCH_TABLE') console.error('[split-meter] list lookup:', e.message);
+  }
+  const byDrn = {};
+  for (const s of split) byDrn[s.DRN] = s;
+  for (const m of data) {
+    const s = byDrn[String(m.drn)];
+    m.meterClass = s ? s.meter_class : 'STANDARD';
+    m.provisioned = true;
+  }
+  for (const s of split) if (!Number(s.provisioned)) data.push(Object.assign(makeRow(s.DRN, s.meter_class), { meterClass: s.meter_class, provisioned: false }));
+  return data;
+}
+
+// meter class per DRN for list endpoints (absent = STANDARD)
+async function classMap(drns) {
+  if (!drns || !drns.length) return {};
+  const rows = await q('SELECT DRN, meter_class FROM MeterSplitStatus WHERE DRN IN (?)', [drns]);
+  const m = {};
+  for (const r of rows) m[r.DRN] = r.meter_class;
+  return m;
+}
+
+module.exports = { ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, DRN_RE, INDOOR_ONLINE_S,
+  _resetRateLimit: () => lastIngest.clear() };

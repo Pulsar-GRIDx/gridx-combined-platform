@@ -34,6 +34,8 @@ var CUSTOMER_ROUTES = [
   // live readings
   { m: 'GET', re: '^/(meterPower|meterEnergy|meterHeaterControl|meterLoadControl|meterHeaterState|meterMainsState|meterMainsControl)/getLastUpdate/' + D + '$', drn: 2 },
   { m: 'GET', re: '^/settings/tokenInformation/' + D + '$', drn: 1 },
+  // split meter (Indoor + Outdoor unit): customer-safe status summary
+  { m: 'GET', re: '^/split-meter/' + D + '/summary$', drn: 1 },
   // geyser
   { m: 'GET|POST|PUT', re: '^/geyser/(control|status|timer|schedules|config)/' + D + '$', drn: 2 },
   { m: 'DELETE', re: '^/geyser/schedules/' + D + '/\\d+$', drn: 1 },
