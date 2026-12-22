@@ -21,7 +21,7 @@ export DATABASE_HOST=localhost
 export DATABASE_PORT=5432
 export DATABASE_NAME=gridxdb
 export DATABASE_USER=pareekshitsachan
-export DATABASE_PASSWORD=Pass@1895
+export DATABASE_PASSWORD='<your-db-password>'
 export DATABASE_SCHEMA=gridxschema
 ```
 

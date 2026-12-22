@@ -24,7 +24,7 @@ npm install pg
 ```
 RDS_HOSTNAME=your_mysql_host
 RDS_USERNAME=your_mysql_user
-RDS_PASSWORD=your_mysql_password
+RDS_PASSWORD=<your-db-password>
 RDS_PORT=3306
 RDS_DB_NAME=your_database_name
 ```
@@ -34,7 +34,7 @@ RDS_DB_NAME=your_database_name
    - Default port: `5432`
    - Database: `gridxdb`
    - Schema: `gridxschema`
-   - Password: `Pass@1895`
+   - Password: `<set in the server's backend .env, never in docs>`
  (matching your TypeORM `Consumption` entity):
 
 ```sql
