@@ -45,7 +45,7 @@ import {
 } from "@react-google-maps/api";
 import Header from "../components/Header";
 import { tokens } from "../theme";
-import { meterAPI, energyAPI, financeAPI, nonGridxAPI } from "../services/api";
+import { meterAPI, energyAPI, financeAPI, nonGridxAPI, splitMeterAPI } from "../services/api";
 import {
   BarChart,
   Bar,
@@ -134,6 +134,31 @@ function meterIcon(isOnline) {
     url: `data:image/svg+xml,${encodeURIComponent(svg)}`,
     scaledSize: { width: 44, height: 44, equals: () => false },
     anchor: { x: 22, y: 22, equals: () => false },
+  };
+}
+
+/* Split meter (Indoor + Outdoor Unit over PLC): a rounded square split into
+   two halves, coloured by telemetry-based connectivity status. */
+const SPLIT_STATUS_COLOURS = {
+  ONLINE: "#4cceac", PLC_DISCONNECTED: "#f2b705", GSM_DISCONNECTED: "#ff8c42",
+  CLOUD_CONNECTION_LOST: "#ff8c42", OFFLINE: "#db4f4a", UNKNOWN: "#9aa5b8",
+};
+function splitStatusColour(status) { return SPLIT_STATUS_COLOURS[status] || SPLIT_STATUS_COLOURS.UNKNOWN; }
+function splitMeterIcon(status, selected) {
+  const c = splitStatusColour(status);
+  const s = selected ? 58 : 50;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${s}" height="${s}" viewBox="0 0 50 50">
+    <rect x="5" y="5" width="40" height="40" rx="10" fill="#1f2a7a" stroke="${c}" stroke-width="4"/>
+    <rect x="11" y="11" width="12" height="28" rx="3" fill="white"/>
+    <rect x="27" y="11" width="12" height="28" rx="3" fill="${c}"/>
+    <path d="M23 25 H27" stroke="white" stroke-width="2.5" stroke-dasharray="2 1.5"/>
+    <text x="17" y="30" font-family="Arial" font-weight="700" font-size="11" fill="#1f2a7a" text-anchor="middle">I</text>
+    <text x="33" y="30" font-family="Arial" font-weight="700" font-size="11" fill="white" text-anchor="middle">O</text>
+  </svg>`;
+  return {
+    url: `data:image/svg+xml,${encodeURIComponent(svg)}`,
+    scaledSize: { width: s, height: s, equals: () => false },
+    anchor: { x: s / 2, y: s / 2, equals: () => false },
   };
 }
 
@@ -261,6 +286,8 @@ export default function MapPage() {
   const [expandedTrans, setExpandedTrans] = useState(null);
   const [nonGridxMeters, setNonGridxMeters] = useState([]);
   const [selectedNonGridx, setSelectedNonGridx] = useState(null);
+  const [splitMarkers, setSplitMarkers] = useState([]);
+  const [selectedSplit, setSelectedSplit] = useState(null);
 
   // Polygon drawing state
   const [drawingMode, setDrawingMode] = useState(false);
@@ -284,10 +311,11 @@ export default function MapPage() {
   useEffect(() => {
     const fetchData = async () => {
       setLoading(true);
-      const [locResult, transResult, ngResult] = await Promise.allSettled([
+      const [locResult, transResult, ngResult, splitResult] = await Promise.allSettled([
         meterAPI.getAllLocations(),
         meterAPI.getAllTransformers(),
         nonGridxAPI.getCustomers(),
+        splitMeterAPI.map(),
       ]);
       if (locResult.status === "fulfilled") {
         setMeterLocations(
@@ -302,10 +330,25 @@ export default function MapPage() {
       if (ngResult.status === "fulfilled" && ngResult.value?.data) {
         setNonGridxMeters(ngResult.value.data.filter(c => c.gpsLat && c.gpsLng));
       }
+      if (splitResult.status === "fulfilled" && Array.isArray(splitResult.value?.data)) {
+        setSplitMarkers(splitResult.value.data);
+      }
       setLoading(false);
     };
     fetchData();
   }, []);
+
+  /* ---- Split meters: status from telemetry age, not the registry flag ---- */
+  const splitByDrn = useMemo(() => {
+    const m = {};
+    splitMarkers.forEach((s) => { m[s.drn] = s; });
+    return m;
+  }, [splitMarkers]);
+  const meterOnline = useCallback((m) => {
+    const s = splitByDrn[m.DRN];
+    if (s) return s.connectivity?.status === "ONLINE";
+    return m.Status === "1" || m.Status === 1 || m.Status === "Active";
+  }, [splitByDrn]);
 
   /* ---- Filtered meters ---- */
   const filteredMeters = useMemo(() => {
@@ -325,7 +368,7 @@ export default function MapPage() {
       const area = m.LocationName || "Unknown";
       if (!areas[area]) areas[area] = { total: 0, online: 0 };
       areas[area].total++;
-      if (m.Status === "1" || m.Status === 1 || m.Status === "Active") {
+      if (meterOnline(m)) {
         areas[area].online++;
       }
     });
@@ -336,7 +379,7 @@ export default function MapPage() {
         offline: data.total - data.online,
       }))
       .sort((a, b) => b.total - a.total);
-  }, [meterLocations]);
+  }, [meterLocations, meterOnline]);
 
   /* ---- Filtered network items ---- */
   const filteredNetworkMeters = useMemo(() => {
@@ -608,7 +651,7 @@ export default function MapPage() {
   const areaStats = useMemo(() => {
     const total = areaMeters.length;
     const online = areaMeters.filter(
-      (m) => m.Status === "1" || m.Status === 1 || m.Status === "Active"
+      (m) => meterOnline(m)
     ).length;
     const offline = total - online;
     const uniqueTransformers = new Set(areaMeters.map((m) => m.TransformerDRN).filter(Boolean));
@@ -876,10 +919,11 @@ export default function MapPage() {
               >
                 {/* Meter markers */}
                 {filteredMeters.map((m) => {
+                  if (splitByDrn[m.DRN]) return null; // drawn by the split-meter layer
                   const lat = parseFloat(m.Lat);
                   const lng = parseFloat(m.Longitude);
                   if (isNaN(lat) || isNaN(lng)) return null;
-                  const isOnline = m.Status === "1" || m.Status === 1 || m.Status === "Active";
+                  const isOnline = meterOnline(m);
                   const isSelected = selectedMeter && selectedMeter.DRN === m.DRN;
                   return (
                     <Marker
@@ -894,6 +938,34 @@ export default function MapPage() {
                         setSelectedMeter(m);
                       }}
                       animation={isSelected ? 1 : undefined}
+                    />
+                  );
+                })}
+
+                {/* Split-meter markers: drawn above standard meters so a split
+                    meter installed next to another meter stays visible. */}
+                {splitMarkers.map((sm) => {
+                  if (!sm.location) return null;
+                  if (search) {
+                    const q = search.toLowerCase();
+                    if (!sm.drn.includes(q) && !(sm.location.suburb || "").toLowerCase().includes(q)) return null;
+                  }
+                  const isSelected = selectedSplit && selectedSplit.drn === sm.drn;
+                  return (
+                    <Marker
+                      key={`split-${sm.drn}`}
+                      position={{ lat: sm.location.lat, lng: sm.location.lng }}
+                      icon={splitMeterIcon(sm.connectivity?.status, isSelected)}
+                      zIndex={1000}
+                      title={`Split meter ${sm.drn}`}
+                      onClick={() => {
+                        if (drawingMode) return;
+                        setSelectedTransformer(null);
+                        setConnectedMeters([]);
+                        setSelectedNonGridx(null);
+                        setSelectedMeter(null);
+                        setSelectedSplit(sm);
+                      }}
                     />
                   );
                 })}
@@ -990,6 +1062,51 @@ export default function MapPage() {
                     }}
                   />
                 )}
+
+                {/* Split-meter InfoWindow */}
+                {selectedSplit && selectedSplit.location && (() => {
+                  const sm = selectedSplit;
+                  const c = splitStatusColour(sm.connectivity?.status);
+                  const row = (k, v) => (
+                    <Box display="flex" justifyContent="space-between" gap={2} key={k}>
+                      <Typography variant="caption" color="#777">{k}</Typography>
+                      <Typography variant="caption" color="#0a1628" fontWeight={600} textAlign="right">{v || "-"}</Typography>
+                    </Box>
+                  );
+                  const last = sm.lastCommunication ? new Date(sm.lastCommunication).toLocaleString() : "never";
+                  return (
+                    <InfoWindow position={{ lat: sm.location.lat, lng: sm.location.lng }} onCloseClick={() => setSelectedSplit(null)}>
+                      <Box sx={{ minWidth: 260, p: 0.5, color: "#0a1628" }}>
+                        <Box display="flex" justifyContent="space-between" alignItems="center" mb={0.3}>
+                          <Typography variant="body2" fontWeight={700} fontFamily="monospace" fontSize="0.85rem">{sm.drn}</Typography>
+                          <Chip label={sm.connectivity?.label || "Unknown"} size="small"
+                            sx={{ bgcolor: `${c}33`, color: "#0a1628", border: `1px solid ${c}`, fontWeight: 600, fontSize: "0.62rem", height: 18 }} />
+                        </Box>
+                        <Typography variant="caption" sx={{ color: "#1f2a7a", fontWeight: 700 }} display="block" mb={0.6}>
+                          SPLIT METER{sm.identityVerified ? " · identity verified" : ""}
+                        </Typography>
+                        {row("Location", [sm.location.street, sm.location.suburb, sm.location.area].filter(Boolean).join(", "))}
+                        {row("GPS", `${sm.location.lat.toFixed(6)}, ${sm.location.lng.toFixed(6)}`)}
+                        <Box sx={{ my: 0.6, borderTop: "1px solid #eee" }} />
+                        {row("Indoor Unit", [sm.indoor.serial, sm.indoor.deviceId].filter(Boolean).join(" / "))}
+                        {row("Indoor firmware", sm.indoor.firmware)}
+                        {row("Outdoor Unit", [sm.outdoor.serial, sm.outdoor.deviceId].filter(Boolean).join(" / "))}
+                        {row("Outdoor firmware", sm.outdoor.firmware)}
+                        {row("PLC pair", sm.plc.pairId ? `${sm.plc.pairId} · ${sm.plc.sessionUp ? "link up" : "link down"}` : null)}
+                        {row("GSM", sm.gsm.registered ? `registered${sm.gsm.signalDbm != null ? ` · ${sm.gsm.signalDbm} dBm` : ""}${sm.gsm.gprs ? " · GPRS" : ""}` : "not registered")}
+                        {row("Last communication", last)}
+                        <Typography variant="caption" color="#777" display="block" mt={0.6}>{sm.connectivity?.reason}</Typography>
+                        <Box sx={{ mt: 1, pt: 0.8, borderTop: "1px solid #eee", display: "flex", justifyContent: "center" }}>
+                          <Typography variant="caption"
+                            sx={{ color: "#1976d2", cursor: "pointer", fontWeight: 600, "&:hover": { textDecoration: "underline" } }}
+                            onClick={() => navigate(`/meter/${sm.drn}`)}>
+                            View Profile →
+                          </Typography>
+                        </Box>
+                      </Box>
+                    </InfoWindow>
+                  );
+                })()}
 
                 {/* Meter InfoWindow */}
                 {selectedMeter && (() => {
@@ -1185,7 +1302,7 @@ export default function MapPage() {
             {networkTab === "meters" && (
               <Box flex={1} overflow="auto" px="10px" pb="10px">
                 {filteredNetworkMeters.map((m) => {
-                  const isOnline = m.Status === "1" || m.Status === 1 || m.Status === "Active";
+                  const isOnline = meterOnline(m);
                   return (
                     <Box
                       key={m.DRN}
@@ -1364,7 +1481,7 @@ export default function MapPage() {
                   </TableHead>
                   <TableBody>
                     {areaMeters.slice(0, 50).map((m) => {
-                      const isOnline = m.Status === "1" || m.Status === 1 || m.Status === "Active";
+                      const isOnline = meterOnline(m);
                       return (
                         <TableRow
                           key={m.DRN}

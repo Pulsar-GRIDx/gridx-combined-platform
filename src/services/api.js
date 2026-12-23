@@ -472,6 +472,7 @@ export const meterHealthAPI = {
 // ===== SPLIT METER (Indoor + Outdoor unit over PLC; reported by the Indoor Unit over GPRS) =====
 export const splitMeterAPI = {
   list: () => get('/split-meter'),
+  map: () => get('/split-meter/map'),
   get: (drn) => get(`/split-meter/${drn}`),
   events: (drn, limit = 50) => get(`/split-meter/${drn}/events?limit=${limit}`),
   summary: (drn) => get(`/split-meter/${drn}/summary`),

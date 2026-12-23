@@ -85,6 +85,14 @@ async function ingestReport(drn, body, verified, models) {
   lastIngest.set(drn, now);
 
   const prev = (await q('SELECT * FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0] || null;
+  // DRN collision guard: a different Indoor Unit must not take over an existing
+  // split-meter record. A report signed with the key pinned to this DRN
+  // (verified) is accepted, because that is how a replaced unit re-registers.
+  if (prev && !verified && prev.indoor_device_id && r.indoor_device_id && prev.indoor_device_id !== r.indoor_device_id) {
+    await q('INSERT INTO MeterSplitEvents (DRN, event_type, detail, source) VALUES (?, ?, ?, ?)',
+      [drn, 'drn_conflict', ('unverified report from Indoor ' + r.indoor_device_id + ' rejected; record belongs to ' + prev.indoor_device_id).slice(0, 255), 'backend']);
+    const e = new Error('DRN ' + drn + ' is registered to a different Indoor Unit'); e.status = 409; throw e;
+  }
   const json = JSON.stringify(body).slice(0, 8000);
   const outdoorReport = r.outdoor_age_s !== null && r.outdoor_data_source && r.outdoor_data_source !== 'NONE'
     ? new Date(now - r.outdoor_age_s * 1000) : null;
@@ -162,6 +170,43 @@ async function ingestReport(drn, body, verified, models) {
 // ── read models ─────────────────────────────────────────────────────────────
 function ageS(d) { return d ? Math.max(0, Math.round((Date.now() - new Date(d).getTime()) / 1000)) : null; }
 
+// ── connectivity status ─────────────────────────────────────────────────────
+// Decided from the time of the last report that actually reached the backend,
+// never from the units' local (PLC) state alone. The Indoor Unit reports every
+// 600 s; HEARTBEAT_TIMEOUT_S (= INDOOR_ONLINE_S, 31 min) allows three missed
+// reports. Beyond OFFLINE_AFTER_S the meter is OFFLINE outright.
+const HEARTBEAT_TIMEOUT_S = INDOOR_ONLINE_S;
+const OFFLINE_AFTER_S = 24 * 3600;
+const CONNECTIVITY_LABELS = {
+  ONLINE: 'Online', PLC_DISCONNECTED: 'PLC Disconnected', GSM_DISCONNECTED: 'GSM Disconnected',
+  CLOUD_CONNECTION_LOST: 'Cloud Connection Lost', OFFLINE: 'Offline', UNKNOWN: 'No Recent Telemetry',
+};
+function connectivity(row) {
+  const last = row ? row.indoor_last_seen : null;
+  const age = ageS(last);
+  let status, reason;
+  if (age === null) {
+    status = 'UNKNOWN'; reason = 'No report from this meter has reached the backend yet';
+  } else if (age <= HEARTBEAT_TIMEOUT_S) {
+    if (row.plc_session_up === 0 || row.plc_session_up === false) {
+      status = 'PLC_DISCONNECTED';
+      reason = 'Indoor Unit reports to the cloud, but has no PLC session to the Outdoor Unit' +
+        (row.plc_mains_tx === 0 ? ' (mains PLC transmit is disabled)' : '');
+    } else {
+      status = 'ONLINE'; reason = 'Reported ' + age + ' s ago (timeout ' + HEARTBEAT_TIMEOUT_S + ' s)';
+    }
+  } else if (age > OFFLINE_AFTER_S) {
+    status = 'OFFLINE'; reason = 'No report for more than 24 h';
+  } else if (row.creg !== null && row.creg !== 1 && row.creg !== 5) {
+    status = 'GSM_DISCONNECTED'; reason = 'No report for ' + Math.round(age / 60) + ' min; last report said the modem was not registered on the GSM network';
+  } else {
+    status = 'CLOUD_CONNECTION_LOST'; reason = 'No report for ' + Math.round(age / 60) + ' min; the modem was registered at the last report';
+  }
+  return { status: status, label: CONNECTIVITY_LABELS[status], reason: reason, lastSeen: last || null, ageS: age,
+    heartbeatTimeoutS: HEARTBEAT_TIMEOUT_S };
+}
+
+
 function view(row, provisioned) {
   if (!row) return null;
   const indoorAge = ageS(row.indoor_last_seen);
@@ -177,6 +222,8 @@ function view(row, provisioned) {
     lastCommunication: row.indoor_last_seen,
     lastCommunicationAgeS: indoorAge,
     reportCount: row.report_count,
+    drnCheck: require('../lib/drn').check(row.DRN),
+    connectivity: connectivity(row),
     indoor: {
       online: indoorOnline, serial: row.indoor_serial, deviceId: row.indoor_device_id, firmware: row.indoor_fw,
       hardware: row.indoor_hw, uptimeS: row.indoor_uptime_s, lastSeen: row.indoor_last_seen,
@@ -232,6 +279,7 @@ async function getSummary(drn) {
     meterClass: v.meterClass,
     lastCommunication: v.lastCommunication,
     lastCommunicationAgeS: v.lastCommunicationAgeS,
+    connectivity: { status: v.connectivity.status, label: v.connectivity.label },
     indoorOnline: v.indoor.online,
     outdoorLinked: v.outdoor.online,
     gsmRegistered: v.gsm.registered,
@@ -246,6 +294,38 @@ async function getSummary(drn) {
 async function list() {
   const rows = await q('SELECT s.*, (p.DRN IS NOT NULL) AS provisioned FROM MeterSplitStatus s LEFT JOIN MeterProfileReal p ON p.DRN = s.DRN ORDER BY s.DRN');
   return rows.map((r) => view(r, r.provisioned));
+}
+
+// Map markers for split meters: the location the technician registered
+// (MeterLocationInfoTable) joined with unit identities and connectivity.
+// Coordinates are never invented: a meter without a valid fix is returned with
+// location null and missing: ['coordinates'] so the UI can ask for them.
+function coord(v, lim) {
+  const n = parseFloat(v);
+  return Number.isFinite(n) && Math.abs(n) <= lim ? n : null;
+}
+async function mapMarkers() {
+  const rows = await q('SELECT s.*, l.Lat AS loc_lat, l.Longitude AS loc_lng, l.Suburb AS loc_suburb, l.LocationName AS loc_name, ' +
+    '(p.DRN IS NOT NULL) AS provisioned, p.StreetName AS street ' +
+    'FROM MeterSplitStatus s LEFT JOIN MeterLocationInfoTable l ON l.DRN = s.DRN LEFT JOIN MeterProfileReal p ON p.DRN = s.DRN ' +
+    "WHERE s.meter_class = 'SPLIT' ORDER BY s.DRN");
+  return rows.map((r) => {
+    const lat = coord(r.loc_lat, 90), lng = coord(r.loc_lng, 180);
+    const ok = lat !== null && lng !== null && !(lat === 0 && lng === 0);
+    const v = view(r, r.provisioned);
+    return {
+      drn: r.DRN, meterClass: r.meter_class, provisioned: !!Number(r.provisioned),
+      location: ok ? { lat: lat, lng: lng, suburb: r.loc_suburb || null, area: r.loc_name || null, street: r.street || null } : null,
+      missing: ok ? [] : ['coordinates'],
+      indoor: { serial: v.indoor.serial, deviceId: v.indoor.deviceId, firmware: v.indoor.firmware },
+      outdoor: { serial: v.outdoor.serial, deviceId: v.outdoor.deviceId, firmware: v.outdoor.firmware },
+      plc: { pairId: v.plc.pairId, sessionUp: v.plc.sessionUp },
+      gsm: { registered: v.gsm.registered, gprs: v.gsm.gprs, signalDbm: v.gsm.signalDbm },
+      identityVerified: v.identityVerified,
+      connectivity: v.connectivity,
+      lastCommunication: v.lastCommunication,
+    };
+  });
 }
 
 async function events(drn, limit) {
@@ -270,7 +350,7 @@ async function classify(drn, meterClass, actor) {
 async function decorateList(data, makeRow) {
   let split = [];
   try {
-    split = await q('SELECT s.DRN, s.meter_class, (p.DRN IS NOT NULL) AS provisioned FROM MeterSplitStatus s LEFT JOIN MeterProfileReal p ON p.DRN = s.DRN');
+    split = await q('SELECT s.*, (p.DRN IS NOT NULL) AS provisioned FROM MeterSplitStatus s LEFT JOIN MeterProfileReal p ON p.DRN = s.DRN');
   } catch (e) {
     if (e.code !== 'ER_NO_SUCH_TABLE') console.error('[split-meter] list lookup:', e.message);
   }
@@ -279,9 +359,14 @@ async function decorateList(data, makeRow) {
   for (const m of data) {
     const s = byDrn[String(m.drn)];
     m.meterClass = s ? s.meter_class : 'STANDARD';
+    // Split meters: status comes from telemetry age, not from the relay state.
+    if (s && s.meter_class === 'SPLIT') { m.connectivity = connectivity(s); m.status = m.connectivity.label; }
     m.provisioned = true;
   }
-  for (const s of split) if (!Number(s.provisioned)) data.push(Object.assign(makeRow(s.DRN, s.meter_class), { meterClass: s.meter_class, provisioned: false }));
+  for (const s of split) if (!Number(s.provisioned)) {
+    const c = connectivity(s);
+    data.push(Object.assign(makeRow(s.DRN, s.meter_class), { meterClass: s.meter_class, provisioned: false, connectivity: c, status: c.label }));
+  }
   return data;
 }
 
@@ -294,5 +379,5 @@ async function classMap(drns) {
   return m;
 }
 
-module.exports = { ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, DRN_RE, INDOOR_ONLINE_S,
+module.exports = { ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, connectivity, mapMarkers, DRN_RE, INDOOR_ONLINE_S,
   _resetRateLimit: () => lastIngest.clear() };

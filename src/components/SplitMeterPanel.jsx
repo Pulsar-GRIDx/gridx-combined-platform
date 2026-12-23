@@ -100,6 +100,14 @@ export default function SplitMeterPanel({ drn }) {
             label={data.identityVerified ? "identity verified" : "identity NOT verified"}
             sx={{ color: data.identityVerified ? ok : warn, "& .MuiChip-icon": { color: "inherit" } }} variant="outlined" />
           {data.provisioned === false && <Chip size="small" label="not commissioned" sx={{ color: warn }} variant="outlined" />}
+          {data.connectivity && (
+            <Tooltip title={`${data.connectivity.reason}. Heartbeat timeout ${Math.round(data.connectivity.heartbeatTimeoutS / 60)} min.`}>
+              <Chip size="small" label={data.connectivity.label.toUpperCase()} sx={{ fontWeight: 800,
+                color: "#fff", backgroundColor: data.connectivity.status === "ONLINE" ? ok
+                  : ["PLC_DISCONNECTED", "GSM_DISCONNECTED", "CLOUD_CONNECTION_LOST"].includes(data.connectivity.status) ? "#d39e00"
+                  : data.connectivity.status === "UNKNOWN" ? colors.grey[500] : bad }} />
+            </Tooltip>
+          )}
           <Typography variant="body2" color={colors.grey[300]}>
             Last communication: <b>{ago(data.lastCommunicationAgeS)}</b> ({fmtTime(data.lastCommunication)}) · {data.reportCount} reports
           </Typography>
@@ -119,7 +127,7 @@ export default function SplitMeterPanel({ drn }) {
       )}
 
       <Box display="flex" gap={2} flexWrap="wrap" mb={2}>
-        {card(<HomeOutlined sx={{ color: colors.blueAccent[400] }} />, "Indoor Unit", pill(indoor.online ? "ONLINE" : "OFFLINE", indoor.online, "Reports over GPRS every 5 minutes"), [
+        {card(<HomeOutlined sx={{ color: colors.blueAccent[400] }} />, "Indoor Unit", pill(indoor.online ? "ONLINE" : "OFFLINE", indoor.online, "Reports over GPRS every 10 minutes"), [
           row("Serial", val(indoor.serial)), row("Device ID", val(indoor.deviceId)), row("Firmware", val(indoor.firmware)),
           row("Hardware", val(indoor.hardware)), row("Uptime", indoor.uptimeS != null ? ago(indoor.uptimeS).replace(" ago", "") : "—"),
           row("Last seen", fmtTime(indoor.lastSeen)),

@@ -55,6 +55,9 @@ function drnOk(req, res, next) {
 platform.get('/', staffOnly, async (req, res) => {
   try { res.json({ success: true, data: await svc.list() }); } catch (e) { fail(res, e); }
 });
+platform.get('/map', staffOnly, async (req, res) => {
+  try { res.json({ success: true, data: await svc.mapMarkers() }); } catch (e) { fail(res, e); }
+});
 platform.get('/:drn/summary', drnOk, async (req, res) => {
   try { res.json({ success: true, data: await svc.getSummary(req.params.drn) }); } catch (e) { fail(res, e); }
 });

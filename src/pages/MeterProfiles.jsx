@@ -168,17 +168,20 @@ export default function MeterProfiles() {
       minWidth: 100,
       renderCell: ({ value }) => {
         const isOnline = value === "Online";
+        // split meters report finer, telemetry-based states (see splitMeterService.connectivity)
+        const warn = ["PLC Disconnected", "GSM Disconnected", "Cloud Connection Lost"].includes(value);
+        const unknown = value === "No Recent Telemetry";
+        const tone = isOnline ? colors.greenAccent[500] : warn ? "#f2b705" : unknown ? colors.grey[400] : colors.redAccent[500];
+        const text = isOnline ? colors.greenAccent[400] : warn ? "#d39e00" : unknown ? colors.grey[300] : colors.redAccent[400];
         return (
           <Chip
             icon={isOnline ? <SignalCellularAlt /> : <SignalCellularOff />}
             label={value}
             size="small"
             sx={{
-              backgroundColor: isOnline
-                ? `${colors.greenAccent[500]}22`
-                : `${colors.redAccent[500]}22`,
-              color: isOnline ? colors.greenAccent[400] : colors.redAccent[400],
-              border: `1px solid ${isOnline ? colors.greenAccent[500] : colors.redAccent[500]}44`,
+              backgroundColor: `${tone}22`,
+              color: text,
+              border: `1px solid ${tone}44`,
               fontWeight: 600,
               fontSize: "12px",
               "& .MuiChip-icon": {
