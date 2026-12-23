@@ -140,7 +140,8 @@ async function ingestReport(drn, body, verified, models) {
     if (r.outdoor_fw && prev.outdoor_fw && prev.outdoor_fw !== r.outdoor_fw) events.push(['firmware', 'Outdoor firmware ' + prev.outdoor_fw + ' -> ' + r.outdoor_fw]);
     if (Number(prev.identity_verified) !== (verified ? 1 : 0)) events.push(['identity', verified ? 'meter identity verified (signed registration)' : 'meter identity NOT verified']);
   }
-  for (const e of r.events) events.push([e.type, e.detail]);
+  // the Indoor Unit reports some of the same transitions itself: keep one copy
+  for (const e of r.events) if (!events.some(([t, d]) => t === e.type && d === e.detail)) events.push([e.type, e.detail]);
   for (const [t, d] of events) await q('INSERT INTO MeterSplitEvents (DRN, event_type, detail) VALUES (?, ?, ?)', [drn, t, d]);
 
   // Readings into the existing tables, only when they are real and current:
