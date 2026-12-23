@@ -207,6 +207,17 @@ function connectivity(row) {
 }
 
 
+// Geyser relay as last reported by the Indoor Unit (not a column: read from
+// the stored report). null when the unit did not report it.
+function geyserFrom(json) {
+  try {
+    const g = json ? (JSON.parse(json) || {}).geyser : null;
+    if (!g || typeof g !== 'object') return null;
+    const f = (v) => (v === undefined || v === null ? null : !!Number(v));
+    return { on: f(g.on), controlled: f(g.ctl) };
+  } catch (e) { return null; }
+}
+
 function view(row, provisioned) {
   if (!row) return null;
   const indoorAge = ageS(row.indoor_last_seen);
@@ -255,6 +266,7 @@ function view(row, provisioned) {
       voltage: row.voltage === null ? null : Number(row.voltage), currentA: row.current_a === null ? null : Number(row.current_a),
       powerW: row.power_w === null ? null : Number(row.power_w), energyKwh: row.energy_kwh === null ? null : Number(row.energy_kwh),
     },
+    geyser: geyserFrom(row.last_report_json),
     lastToken: row.last_token_result ? { result: row.last_token_result, channel: row.last_token_channel, at: row.last_token_at } : null,
   };
 }
