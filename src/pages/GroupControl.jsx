@@ -55,6 +55,7 @@ import {
   Polyline,
 } from "@react-google-maps/api";
 import { tokens } from "../theme";
+import { splitMeterIcon, splitStatusColour } from "../components/splitMeterMarker";
 import { groupControlAPI, energyAnalyticsAPI, mqttAPI } from "../services/api";
 import { getSubstationMarkers, getConnectionLines } from "../components/EnergyAnalytics";
 
@@ -1219,7 +1220,7 @@ export default function GroupControl() {
               ))}
 
               {/* Meter markers */}
-              {layers.meterMarkers && meters.map(meter => (
+              {layers.meterMarkers && meters.filter(m => m.meterClass !== "SPLIT").map(meter => (
                 <MeterDot
                   key={meter.DRN}
                   meter={meter}
@@ -1227,6 +1228,24 @@ export default function GroupControl() {
                   onClick={() => setClickedMeter(meter)}
                 />
               ))}
+
+              {/* Split meters: own marker, drawn above standard meters so one
+                  installed next to another meter stays visible */}
+              {layers.meterMarkers && meters.filter(m => m.meterClass === "SPLIT").map(meter => {
+                const lat = parseFloat(meter.Lat);
+                const lng = parseFloat(meter.Longitude);
+                if (isNaN(lat) || isNaN(lng)) return null;
+                return (
+                  <Marker
+                    key={`split-${meter.DRN}`}
+                    position={{ lat, lng }}
+                    icon={splitMeterIcon(meter.connectivity?.status, clickedMeter?.DRN === meter.DRN)}
+                    zIndex={1000}
+                    title={`Split meter ${meter.DRN}`}
+                    onClick={() => setClickedMeter(meter)}
+                  />
+                );
+              })}
 
               {/* Substation InfoWindow */}
               {clickedSubstation && (
@@ -1330,6 +1349,31 @@ export default function GroupControl() {
                       <Typography variant="subtitle2" fontWeight={700} fontSize="13px" fontFamily="monospace">
                         {clickedMeter.DRN}
                       </Typography>
+                      {clickedMeter.meterClass === "SPLIT" ? (
+                        <Box mt={0.5}>
+                          <Chip
+                            label={clickedMeter.connectivity?.label || "Unknown"}
+                            size="small"
+                            sx={{ height: 20, fontSize: 10, fontWeight: 600, color: "#1a1a2e",
+                              bgcolor: `${splitStatusColour(clickedMeter.connectivity?.status)}33`,
+                              border: `1px solid ${splitStatusColour(clickedMeter.connectivity?.status)}` }}
+                          />
+                          <Typography variant="caption" display="block" fontWeight={700} color="#1f2a7a" mt={0.5} fontSize="10px">
+                            SPLIT METER{clickedMeter.split?.identityVerified ? " · identity verified" : ""}
+                          </Typography>
+                          {[
+                            ["Indoor", [clickedMeter.split?.indoorDeviceId, clickedMeter.split?.indoorFw].filter(Boolean).join(" · ")],
+                            ["Outdoor", [clickedMeter.split?.outdoorDeviceId, clickedMeter.split?.outdoorFw].filter(Boolean).join(" · ")],
+                            ["PLC", clickedMeter.split?.pairId ? `${clickedMeter.split.pairId} · ${clickedMeter.split.plcUp ? "link up" : "link down"}` : "-"],
+                            ["Last report", clickedMeter.connectivity?.lastSeen ? new Date(clickedMeter.connectivity.lastSeen).toLocaleString() : "never"],
+                          ].map(([k, v]) => (
+                            <Box key={k} display="flex" justifyContent="space-between" gap={1.5}>
+                              <Typography fontSize="10px" color="#6B7280">{k}</Typography>
+                              <Typography fontSize="10px" fontWeight={600} color="#1a1a2e">{v || "-"}</Typography>
+                            </Box>
+                          ))}
+                        </Box>
+                      ) : (
                       <Chip
                         label={online ? "Online" : "Offline"}
                         size="small"
@@ -1341,6 +1385,7 @@ export default function GroupControl() {
                           color: online ? "#059669" : "#DC2626",
                         }}
                       />
+                      )}
                       {clickedMeter.LocationName && (
                         <Typography variant="caption" display="block" color="#6B7280" mt={0.5} fontSize="10px">
                           {clickedMeter.LocationName}
@@ -1378,6 +1423,7 @@ export default function GroupControl() {
               { color: "#f2b705", label: "Mains ON, Geyser OFF" },
               { color: "#db4f4a", label: "Mains OFF" },
               { color: "#4a5568", label: "Offline" },
+              { color: "#1f2a7a", label: "Split Meter (I/O)", shape: "square" },
               { color: "#3B82F6", label: "Primary Substation", shape: "square" },
               { color: "#F59E0B", label: "Distribution Node", shape: "diamond" },
             ].map(item => (

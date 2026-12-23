@@ -341,6 +341,37 @@ async function mapMarkers() {
   });
 }
 
+// Network Map rows (MeterLocationInfoTable + state): mark split meters and
+// give them telemetry-based status. Status '1' only when ONLINE (reports
+// arriving and the PLC link up); relay states come from the Indoor Unit's
+// report because split meters do not write the MQTT state tables.
+async function decorateMapRows(rows) {
+  if (!Array.isArray(rows) || !rows.length) return rows;
+  let split = [];
+  try {
+    split = await q("SELECT * FROM MeterSplitStatus WHERE meter_class = 'SPLIT'");
+  } catch (e) {
+    if (e.code !== 'ER_NO_SUCH_TABLE') console.error('[split-meter] map rows:', e.message);
+    return rows;
+  }
+  const byDrn = {};
+  for (const s of split) byDrn[s.DRN] = s;
+  return rows.map((r) => {
+    const s = byDrn[String(r.DRN)];
+    if (!s) return r;
+    const c = connectivity(s);
+    const g = geyserFrom(s.last_report_json);
+    return Object.assign({}, r, {
+      meterClass: 'SPLIT', connectivity: c,
+      Status: c.status === 'ONLINE' ? '1' : '0',
+      mains_state: s.load_on === null ? r.mains_state : String(s.load_on ? 1 : 0),
+      geyser_state: g && g.on !== null ? String(g.on ? 1 : 0) : r.geyser_state,
+      split: { indoorDeviceId: s.indoor_device_id, indoorFw: s.indoor_fw, outdoorDeviceId: s.outdoor_device_id,
+        outdoorFw: s.outdoor_fw, pairId: s.pair_id, plcUp: !!s.plc_session_up, identityVerified: !!s.identity_verified },
+    });
+  });
+}
+
 async function events(drn, limit) {
   const n = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 500);
   return q('SELECT id, event_type AS type, detail, source, created_at AS at FROM MeterSplitEvents WHERE DRN = ? ORDER BY id DESC LIMIT ' + n, [drn]);
@@ -392,5 +423,5 @@ async function classMap(drns) {
   return m;
 }
 
-module.exports = { ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, connectivity, mapMarkers, DRN_RE, INDOOR_ONLINE_S,
+module.exports = { ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, connectivity, mapMarkers, decorateMapRows, DRN_RE, INDOOR_ONLINE_S,
   _resetRateLimit: () => lastIngest.clear() };

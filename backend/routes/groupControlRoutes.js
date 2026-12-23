@@ -124,6 +124,8 @@ function getCachedMetersState(callback) {
     ) eu ON ml.DRN = eu.DRN AND eu.rn = 1
     ORDER BY ml.LocationName, ml.DRN
   `).then(function(rows) {
+    return require('../splitMeter/splitMeterService').decorateMapRows(rows);
+  }).then(function(rows) {
     _metersStateCache.data = rows;
     _metersStateCache.ts = Date.now();
     callback(null, rows);
