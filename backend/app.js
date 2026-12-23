@@ -131,6 +131,8 @@ const hwRegistrationLimiter = rateLimit({
 if (process.env.RUN_MIGRATIONS_ON_START !== 'false') {
   require('./migrations/20261222_split_meter').migrate(require('./config/db'))
     .catch(function(e) { console.error('[migrate:split_meter] FAILED:', e.message); });
+  require('./migrations/20261223_split_ota').migrate(require('./config/db'))
+    .catch(function(e) { console.error('[migrate:split_ota] FAILED:', e.message); });
   require('./migrations/20261029_customer_meters').migrate(require('./config/db'))
     .then(function(r) { console.log('[migrate:customer_meters] ok', JSON.stringify({ created: r.created, backfilled: r.backfilled, foreignKeys: r.foreignKeys, skippedForeignKeys: r.skippedForeignKeys, unmatchedLegacyUsers: r.unmatchedLegacyUsers.length })); })
     .catch(function(e) { console.error('[migrate:customer_meters] FAILED:', e.message); });
