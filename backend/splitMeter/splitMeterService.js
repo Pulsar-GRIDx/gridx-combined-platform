@@ -73,6 +73,7 @@ function badRequest(msg) { const e = new Error(msg); e.status = 400; return e; }
 
 // ── ingestion ───────────────────────────────────────────────────────────────
 const lastIngest = new Map();
+let powerSkipNoted = false;
 const MIN_INTERVAL_MS = 15000;
 
 async function ingestReport(drn, body, verified, models) {
@@ -150,11 +151,16 @@ async function ingestReport(drn, body, verified, models) {
   const rt = r.ts || Math.floor(now / 1000);
   const writes = [];
   if (models) {
-    if (fresh && r.voltage !== null) writes.push(['MeteringPower', models.power, [r.current_a, r.voltage, r.power_w, null, r.apparent_va, null, null, r.power_factor, rt, 0]]);
+    // MeteringPower needs reactive power, temperature and frequency (NOT NULL),
+    // which the split meter does not report: skip it rather than store zeros.
+    if (fresh && r.voltage !== null && !powerSkipNoted) {
+      powerSkipNoted = true;
+      console.warn('[split-meter] MeteringPower not written for split meters: reactive power, temperature and frequency are not reported');
+    }
     if (fresh && r.credit_valid && r.credit_kwh !== null)
       writes.push(['MeterCumulativeEnergyUsage', models.energy, [r.energy_kwh !== null ? Math.round(r.energy_kwh * 1000) : null, 0, r.credit_kwh, 0, 0, 0, rt, 0]]);
     if (fresh && r.load_on !== null) writes.push(['MeterLoadControl', models.load, [r.geyser_on || 0, r.geyser_ctl || 0, r.load_on, r.load_cmd !== null ? r.load_cmd : r.load_on]]);
-    if (r.gsm_state && r.csq !== null) writes.push(['MeterCellularNetworkProperties', models.cell, [r.csq, r.operator_name, r.sim_phone, r.imei, rt]]);
+    if (r.gsm_state && r.csq !== null) writes.push(['MeterCellularNetworkProperties', models.cell, [r.csq, r.operator_name || '', r.sim_phone || '', r.imei || '', rt]]);
   }
   const written = [];
   for (const [table, Model, arr] of writes) {
