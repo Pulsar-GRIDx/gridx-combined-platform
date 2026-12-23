@@ -100,6 +100,12 @@ function releaseView(r, meter, act) {
   };
 }
 
+// an interrupted tablet update (app restarted, tablet replaced) is resumed as
+// the same job: the meter keeps what it received and continues from there
+function resumable(act, r) {
+  return !!(act && r && act.source === 'TABLET' && act.release_id === r.id && ['QUEUED', 'DOWNLOADING'].includes(act.state));
+}
+
 async function forMeter(drn) {
   const meter = await meterRow(drn);
   const act = await activeJob(drn);
@@ -113,7 +119,7 @@ async function forMeter(drn) {
     outdoor: meter ? { fw: meter.outdoor_fw, version: rules.fwNumber(meter.outdoor_fw), hw: rules.hwRevision(meter.outdoor_hw), delivery: 'WIRED', limit: rules.OUTDOOR_LIMIT } : null,
     identityVerified: !!(meter && meter.identity_verified),
     activeJob: act,
-    releases: rel.map((r) => releaseView(r, meter, act)),
+    releases: rel.map((r) => Object.assign(releaseView(r, meter, act), resumable(act, r) ? { resumeJob: act.id } : {})),
     jobs,
   };
 }
@@ -135,6 +141,10 @@ async function startTabletJob(drn, releaseId, actor, installedOverride) {
   let m = meter;
   if (meter && installedOverride && rules.verCmp(rules.fwNumber(installedOverride), rules.fwNumber(meter.indoor_fw)) > 0) {
     m = Object.assign({}, meter, { indoor_fw: installedOverride });
+  }
+  if (resumable(act, r)) {
+    await event(act, act.state, 'resumed from the Maintenance app', actor);
+    return { id: act.id, resumed: true, manifest: r.manifest, signature: r.signature, size: r.size, sha256: r.sha256, version: r.version };
   }
   const e = rules.eligibility(m, r, act);
   if (!e.eligible) throw err(409, e.reason);
