@@ -140,6 +140,9 @@ async function ingestReport(drn, body, verified, models) {
     if (r.indoor_fw && prev.indoor_fw && prev.indoor_fw !== r.indoor_fw) events.push(['firmware', 'Indoor firmware ' + prev.indoor_fw + ' -> ' + r.indoor_fw]);
     if (r.outdoor_fw && prev.outdoor_fw && prev.outdoor_fw !== r.outdoor_fw) events.push(['firmware', 'Outdoor firmware ' + prev.outdoor_fw + ' -> ' + r.outdoor_fw]);
     if (Number(prev.identity_verified) !== (verified ? 1 : 0)) events.push(['identity', verified ? 'meter identity verified (signed registration)' : 'meter identity NOT verified']);
+    // geyser relay transitions (the Indoor Unit switches it locally): the customer's "on since" comes from these
+    const pg = geyserFrom(prev.last_report_json);
+    if (r.geyser_on !== null && pg && pg.on !== null && pg.on !== !!r.geyser_on) events.push(['geyser', 'Geyser ' + (r.geyser_on ? 'ON' : 'OFF')]);
   }
   // the Indoor Unit reports some of the same transitions itself: keep one copy
   for (const e of r.events) if (!events.some(([t, d]) => t === e.type && d === e.detail)) events.push([e.type, e.detail]);
@@ -289,6 +292,19 @@ async function getDetail(drn) {
 }
 
 // Customer-facing subset: no serials, keys, ICCID/IMEI or commissioning data.
+// Geyser for the customer: state as last reported by the Indoor Unit and, when
+// a transition was seen, since when it has been in that state. since is null
+// when no transition was recorded (never guessed from the report time).
+async function geyserSummary(drn, g) {
+  if (!g || g.on === null) return null;
+  let since = null;
+  try {
+    const ev = (await q("SELECT detail, created_at FROM MeterSplitEvents WHERE DRN = ? AND event_type = 'geyser' ORDER BY id DESC LIMIT 1", [drn]))[0];
+    if (ev && ev.detail === 'Geyser ' + (g.on ? 'ON' : 'OFF')) since = ev.created_at;
+  } catch (e) { console.error('[split-meter] geyser since:', e.message); }
+  return { on: g.on, controlled: g.controlled, since: since };
+}
+
 async function getSummary(drn) {
   const row = (await q('SELECT * FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0];
   if (!row) return { drn: drn, meterClass: 'STANDARD' };
@@ -306,6 +322,7 @@ async function getSummary(drn) {
     credit: v.credit,
     loadOn: v.metering.loadOn,
     powerW: v.metering.powerW,
+    geyser: await geyserSummary(drn, v.geyser),
     lastToken: v.lastToken ? { result: v.lastToken.result, channel: v.lastToken.channel, at: v.lastToken.at } : null,
   };
 }

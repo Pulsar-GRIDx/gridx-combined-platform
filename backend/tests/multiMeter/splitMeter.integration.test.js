@@ -231,6 +231,30 @@ d('split meter', () => {
     expect((await get('/cb/split-meter/' + SPLIT + '/summary')).status).toBe(401);
   });
 
+  test('customer summary shows the geyser state and since when, only from a recorded switch', async () => {
+    const sum = async () => (await get('/cb/split-meter/' + SPLIT + '/summary', customerToken)).body.data.geyser;
+    svc._resetRateLimit();
+    await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ geyser: { on: 0, ctl: 0 } }));
+    const off = await sum();
+    expect(off.on).toBe(false);
+    // no switch recorded yet: since is unknown, never the report time
+    if ((await q("SELECT COUNT(*) AS n FROM MeterSplitEvents WHERE DRN = ? AND event_type = 'geyser'", [SPLIT]))[0].n === 0) expect(off.since).toBeNull();
+    svc._resetRateLimit();
+    await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ geyser: { on: 1, ctl: 1 } }));
+    const on = await sum();
+    expect(on).toMatchObject({ on: true, controlled: true });
+    expect(on.since).not.toBeNull();
+    const ev = await q("SELECT detail FROM MeterSplitEvents WHERE DRN = ? AND event_type = 'geyser' ORDER BY id DESC LIMIT 1", [SPLIT]);
+    expect(ev[0].detail).toBe('Geyser ON');
+    // same state again: no new event, same since
+    svc._resetRateLimit();
+    await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ geyser: { on: 1, ctl: 1 } }));
+    expect((await sum()).since).toEqual(on.since);
+    svc._resetRateLimit();
+    await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ geyser: { on: 0, ctl: 0 } }));
+    expect((await sum()).on).toBe(false);
+  });
+
   test('customer meter list carries the meter class', async () => {
     const r = await get('/cb/customer/meters', customerToken);
     expect(r.status).toBe(200);
