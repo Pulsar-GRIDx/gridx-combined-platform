@@ -20,6 +20,7 @@
 // Customer tokens reach only /summary: middleware/meterOwnership.js refuses
 // every route that is not on its allow-list and checks the meter is theirs.
 const express = require('express');
+const drnAliases = require('../lib/drnAliases');
 const svc = require('./splitMeterService');
 const ota = require('./splitOtaService');
 const authMeter = require('../hardware/middleware/meterAuth');
@@ -42,6 +43,7 @@ function fail(res, e) {
 const hardware = express.Router();
 hardware.post('/MeterLog/:id', authMeter, async (req, res) => {
   try {
+    if (await drnAliases.refuseRetired(res, String(req.params.id), 'split report')) return;   // authorised DRN change
     const r = await svc.ingestReport(String(req.params.id), req.body, req.meterAuth === true, models);
     let offer = null;
     try { offer = await ota.onReport(String(req.params.id), req.body && req.body.ota, req.meterAuth === true); }
@@ -53,7 +55,10 @@ hardware.post('/MeterLog/:id', authMeter, async (req, res) => {
 });
 hardware.post('/OtaChunk/:id', authMeter, async (req, res) => {
   if (req.meterAuth !== true) return res.status(401).json({ err: 535, error: 'firmware only for a verified meter token' });
-  try { res.json(await ota.chunk(String(req.params.id), req.body)); } catch (e) { fail(res, e); }
+  try {
+    if (await drnAliases.refuseRetired(res, String(req.params.id), 'split OTA chunk')) return;
+    res.json(await ota.chunk(String(req.params.id), req.body));
+  } catch (e) { fail(res, e); }
 });
 
 // ── platform ────────────────────────────────────────────────────────────────

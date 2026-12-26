@@ -99,6 +99,13 @@ router.post("/getAccessToken", async (req, res) => {
   if (!DRN_RE.test(DRN)) {
     return res.status(400).json({ error: "DRN must be 13 digits" });
   }
+  try {
+    // authorised DRN change: a retired DRN never gets a token again
+    if (await require("../lib/drnAliases").refuseRetired(res, DRN, "meter registration")) return;
+  } catch (e) {
+    console.error("[METER-AUTH] DRN alias lookup failed:", e.message);
+    return res.status(503).json({ error: "registration temporarily unavailable" });
+  }
 
   try {
     const hasRealSignature = parsed.signed && typeof parsed.signature === "string" &&

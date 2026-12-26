@@ -24,6 +24,8 @@ const OTHER = '0260028359123';        // provisioned ordinary meter, owned by so
 const NEW_SPLIT = '0000129999371';    // split meter that reports before commissioning
 
 let request, app, db, svc;
+let regKey = null;
+const NEW_DRN = '0260129999363';      // authorised replacement DRN for SPLIT (2026-12-26)
 const raw = (c, sql, p) => new Promise((res, rej) => c.query(sql, p || [], (e, r) => (e ? rej(e) : res(r))));
 const q = (sql, p) => raw(db, sql, p);
 
@@ -127,7 +129,8 @@ d('split meter', () => {
 
   test('signed registration (pin window open) gives a verified identity', async () => {
     expect((await post('/meters/pin-window', staff(), { drns: [SPLIT], hours: 1 })).status).toBe(200);
-    const reg = await post('/meters/getAccessToken', null, signed(SPLIT, meterKey()));
+    regKey = meterKey();                     // kept: the DRN-change test re-registers the same Indoor Unit
+    const reg = await post('/meters/getAccessToken', null, signed(SPLIT, regKey));
     expect(reg.status).toBe(200);
     meterToken = JSON.parse(reg.body.data).accessToken;
     const r = await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report());
@@ -235,5 +238,62 @@ d('split meter', () => {
     const m = (Array.isArray(list) ? list : []).find((x) => x.drn === SPLIT);
     expect(m).toBeDefined();
     expect(m.meterClass).toBe('SPLIT');
+  });
+  test('authorised DRN change: rows move, old DRN is refused, same Indoor Unit continues under the new DRN', async () => {
+    await require('../../migrations/20261226_drn_aliases').migrate(db, { log: () => {} });
+    const conn = mysql.createConnection({ host: HOST, port: Number(PORT), user: USER, password: PASS, database: DBNAME });
+    const change = require('../../scripts/drnChange');
+    const quiet = () => {};
+    const before = (await q('SELECT COUNT(*) n FROM MeterSplitEvents WHERE DRN = ?', [SPLIT]))[0].n;
+    // dry run writes nothing
+    const dry = await change.run(conn, { old: SPLIT, new: NEW_DRN, reason: 'test', by: 'jest' }, quiet);
+    expect(dry.applied).toBe(false);
+    expect((await q('SELECT COUNT(*) n FROM MeterSplitStatus WHERE DRN = ?', [SPLIT]))[0].n).toBe(1);
+    // a non-GRIDx target and a target already in use are refused
+    await expect(change.run(conn, { old: SPLIT, new: '0000129999371', reason: 'x', by: 'jest', apply: true }, quiet)).rejects.toThrow(/not a valid GRIDx DRN/);
+    await expect(change.run(conn, { old: SPLIT, new: OTHER, reason: 'x', by: 'jest', apply: true }, quiet)).rejects.toThrow(/already exists/);
+
+    const audit = await change.run(conn, { old: SPLIT, new: NEW_DRN, reason: 'manufacturer code 0260', by: 'jest', apply: true }, quiet);
+    expect(audit.applied).toBe(true);
+    for (const t of ['MeterProfileReal', 'MeterSplitStatus', 'MeterDeviceKeys', 'MeterLastSeen', 'CustomerMeters', 'MeterCumulativeEnergyUsage']) {
+      expect((await q('SELECT COUNT(*) n FROM ' + t + ' WHERE DRN = ?', [SPLIT]))[0].n).toBe(0);
+      expect((await q('SELECT COUNT(*) n FROM ' + t + ' WHERE DRN = ?', [NEW_DRN]))[0].n).toBeGreaterThan(0);
+    }
+    expect((await q('SELECT COUNT(*) n FROM MeterSplitEvents WHERE DRN = ?', [NEW_DRN]))[0].n).toBe(before + 1);   // history kept + audit event
+    expect((await q('SELECT new_drn FROM MeterDrnAliases WHERE old_drn = ?', [SPLIT]))[0].new_drn).toBe(NEW_DRN);
+    expect((await q('SELECT COUNT(*) n FROM MeterProfileReal WHERE DRN = ?', [OTHER]))[0].n).toBe(1);            // other meter untouched
+
+    require('../../lib/drnAliases')._setQueryForTest(null);   // drop the 30 s cache
+    svc._resetRateLimit();
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    // stale firmware / old token / unsigned: the old DRN is never accepted or recreated
+    expect((await post('/meterSplitStatus/MeterLog/' + SPLIT, null, report())).status).toBe(410);
+    expect((await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report())).status).toBeGreaterThanOrEqual(401);
+    expect((await post('/meters/getAccessToken', null, signed(SPLIT, regKey))).status).toBe(410);
+    warn.mockRestore();
+    expect((await q('SELECT COUNT(*) n FROM MeterSplitStatus WHERE DRN = ?', [SPLIT]))[0].n).toBe(0);
+    expect((await q('SELECT COUNT(*) n FROM MeterLastSeen WHERE DRN = ?', [SPLIT]))[0].n).toBe(0);
+
+    // the same Indoor Unit (pinned key moved with the meter) registers under the new DRN without a pin window
+    const reg = await post('/meters/getAccessToken', null, signed(NEW_DRN, regKey));
+    expect(reg.status).toBe(200);
+    const tok = JSON.parse(reg.body.data).accessToken;
+    svc._resetRateLimit();
+    const r = await post('/meterSplitStatus/MeterLog/' + NEW_DRN, tok, report());
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ verified: true, created: false });
+    // the customer keeps the meter under its new DRN
+    require('../../services/customerMeterService').invalidate();   // the script runs out of process: the 10 s ownership cache expires
+    const s = await get('/cb/split-meter/' + NEW_DRN + '/summary', customerToken);
+    expect(s.status).toBe(200);
+    expect(s.body.data.drn).toBe(NEW_DRN);
+
+    // reversible
+    const back = await change.run(conn, { revert: true, old: SPLIT, new: NEW_DRN, by: 'jest', apply: true }, quiet);
+    expect(back.applied).toBe(true);
+    expect((await q('SELECT COUNT(*) n FROM MeterSplitStatus WHERE DRN = ?', [SPLIT]))[0].n).toBe(1);
+    expect((await q('SELECT COUNT(*) n FROM MeterSplitStatus WHERE DRN = ?', [NEW_DRN]))[0].n).toBe(0);
+    expect((await q('SELECT COUNT(*) n FROM MeterDrnAliases', []))[0].n).toBe(0);
+    await new Promise((res) => conn.end(res));
   });
 });

@@ -133,6 +133,8 @@ if (process.env.RUN_MIGRATIONS_ON_START !== 'false') {
     .catch(function(e) { console.error('[migrate:split_meter] FAILED:', e.message); });
   require('./migrations/20261223_split_ota').migrate(require('./config/db'))
     .catch(function(e) { console.error('[migrate:split_ota] FAILED:', e.message); });
+  require('./migrations/20261226_drn_aliases').migrate(require('./config/db'))
+    .catch(function(e) { console.error('[migrate:drn_aliases] FAILED:', e.message); });
   require('./migrations/20261029_customer_meters').migrate(require('./config/db'))
     .then(function(r) { console.log('[migrate:customer_meters] ok', JSON.stringify({ created: r.created, backfilled: r.backfilled, foreignKeys: r.foreignKeys, skippedForeignKeys: r.skippedForeignKeys, unmatchedLegacyUsers: r.unmatchedLegacyUsers.length })); })
     .catch(function(e) { console.error('[migrate:customer_meters] FAILED:', e.message); });
