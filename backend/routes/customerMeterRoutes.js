@@ -26,6 +26,7 @@ router.get('/meters', customer, customerController.listMeters);
 router.post('/meters/link/request', customer, customerController.linkRequest);
 router.get('/meters/link/status/:token', customer, customerController.linkStatus);
 router.post('/meters/link/complete', customer, customerController.linkComplete);
+router.post('/meters/link/by-number', customer, customerController.linkByNumber);
 router.patch('/meters/:drn', customer, customerController.renameMeter);
 router.delete('/meters/:drn', customer, customerController.unlinkMeter);
 router.get('/meters/:drn/members', customer, customerController.meterMembers);

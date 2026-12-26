@@ -61,7 +61,7 @@ var CUSTOMER_ROUTES = [
   // account
   { m: 'GET|POST', re: '^/user-notifications/(unseen|ack)$', drn: 0 },
   { m: 'GET', re: '^/customer/(me|meters)$', drn: 0 },
-  { m: 'POST', re: '^/customer/(logout|meters/link/request|meters/link/complete)$', drn: 0 },
+  { m: 'POST', re: '^/customer/(logout|meters/link/request|meters/link/complete|meters/link/by-number)$', drn: 0 },
   { m: 'GET', re: '^/customer/meters/link/status/[a-f0-9]{32}$', drn: 0 },
   { m: 'PATCH|DELETE', re: '^/customer/meters/' + D + '$', drn: 1 },
   { m: 'GET', re: '^/customer/meters/' + D + '/members$', drn: 1 },
@@ -71,8 +71,8 @@ var CUSTOMER_ROUTES = [
 });
 
 // Linking names a meter the account does not hold yet; that DRN is
-// authorised by the link flow itself (meter-button proof), not here.
-var LINK_PATHS = /^\/customer\/meters\/link\/(request|complete)$/;
+// authorised by the link flow itself (meter-button or authorised-number proof), not here.
+var LINK_PATHS = /^\/customer\/meters\/link\/(request|complete|by-number)$/;
 
 // Body / query fields that name the caller's own meter. A credit-transfer
 // recipient travels as `target_meter` and is deliberately not listed.

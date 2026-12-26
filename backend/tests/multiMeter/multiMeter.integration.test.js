@@ -279,6 +279,106 @@ d('multi-meter accounts and meter isolation (integration, isolated test DB)', ()
     });
   });
 
+  // ── Adding a meter with an authorised phone number (meter may be offline) ──
+  describe('add meter by authorised number', () => {
+    const E = '0260129999363';                 // offline bench meter: no MeterLastSeen row
+    const EXTRA = ['0260400000001', '0260400000002', '0260400000003', '0260400000004'];
+    const HOME = '0260400000005';           // the account's first meter
+    let W; let wid;
+    // logPlatformAudit is fire-and-forget: wait for the row to land.
+    async function auditCount(type, want) {
+      let n = -1;
+      for (let i = 0; i < 40; i++) {
+        n = (await q('SELECT COUNT(*) AS n FROM PlatformAuditLog WHERE user_id = ? AND type = ?', [wid, type]))[0].n;
+        if (n >= want) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return n;
+    }
+
+    beforeAll(async () => {
+      await q("CREATE TABLE IF NOT EXISTS MeterAuthorizedNumbers (id INT AUTO_INCREMENT PRIMARY KEY, drn VARCHAR(50) NOT NULL, phone_number VARCHAR(30) NOT NULL, synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY unique_drn_phone (drn, phone_number))");
+      for (const drn of [E, HOME].concat(EXTRA)) {
+        await q("INSERT INTO MeterProfileReal (DRN, Name, Surname, City, StreetName, HouseNumber) VALUES (?, 'Bench', 'Test', 'Windhoek', 'Main St', '2')", [drn]);
+        await q('INSERT INTO MeterAuthorizedNumbers (drn, phone_number) VALUES (?, ?)', [drn, '+264811112222']);
+      }
+      await q('INSERT INTO MeteringPower (DRN, active_power) VALUES (?, 444)', [EXTRA[0]]);
+      await q("INSERT INTO SystemUsers (Email, Password, FirstName, LastName, DRN) VALUES ('w5@example.test', ?, 'Five', 'Meters', ?)", [require('bcryptjs').hashSync('Passw0rd!', 4), HOME]);
+      wid = (await q("SELECT UserID FROM SystemUsers WHERE Email = 'w5@example.test'"))[0].UserID;
+      await require('../../services/customerMeterService').link(wid, HOME, { via: 'admin' });
+      W = (await signin('w5@example.test', 'Passw0rd!', HOME)).body.token;
+      customerControllers._resetByNumberLimiter();
+    });
+
+    test('an offline meter is added when the number matches the meter\'s list (local format accepted)', async () => {
+      const res = await post('/cb/customer/meters/link/by-number', W, { DRN: E, phone: '081 111 2222' });
+      expect(res.status).toBe(200);
+      expect(res.body.linked).toBe(true);
+      expect(res.body.role).toBe('owner');
+      expect(res.body.maxMeters).toBe(5);
+      const row = res.body.meters.find((m) => m.drn === E);
+      expect(row).toBeTruthy();
+      expect(row.lastSeen).toBeNull();      // offline: no invented last-seen
+      expect(await auditCount('METER_LINK', 1)).toBe(1);
+      const audit = await q("SELECT type, detail FROM PlatformAuditLog WHERE user_id = ? AND type = 'METER_LINK' ORDER BY id DESC LIMIT 1", [wid]);
+      expect(audit[0].detail).toMatch(/via=auth_number/);
+    });
+
+    test('the new meter is readable and selectable at sign-in; others stay refused', async () => {
+      expect((await signin('w5@example.test', 'Passw0rd!', E)).status).toBe(200);
+      expect((await get('/cb/meterPower/getLastUpdate/' + C, W)).status).toBe(403);
+    });
+
+    test('a number that is not on the meter is refused and audited; unknown DRN looks the same', async () => {
+      const bad = await post('/cb/customer/meters/link/by-number', W, { DRN: EXTRA[0], phone: '0819999999' });
+      expect(bad.status).toBe(403);
+      expect(bad.body.code).toBe('AUTH_NUMBER_MISMATCH');
+      const unknown = await post('/cb/customer/meters/link/by-number', W, { DRN: '0260123123123', phone: '0811112222' });
+      expect(unknown.status).toBe(403);
+      expect(unknown.body).toEqual(bad.body);
+      expect(await auditCount('METER_LINK_FAILED', 2)).toBe(2);
+      expect((await post('/cb/customer/meters/link/by-number', W, { DRN: '123', phone: '0811112222' })).status).toBe(400);
+      expect((await post('/cb/customer/meters/link/by-number', W, { DRN: EXTRA[0], phone: 'abc' })).status).toBe(400);
+    });
+
+    test('a duplicate add is reported as already linked and creates no second row', async () => {
+      const dup = await post('/cb/customer/meters/link/by-number', W, { DRN: E, phone: '0811112222' });
+      expect(dup.status).toBe(200);
+      expect(dup.body.alreadyLinked).toBe(true);
+      expect((await q('SELECT COUNT(*) AS n FROM CustomerMeters WHERE UserID = ? AND DRN = ?', [wid, E]))[0].n).toBe(1);
+    });
+
+    test('an account holds at most five meters', async () => {
+      for (const drn of EXTRA.slice(0, 3)) {
+        expect((await post('/cb/customer/meters/link/by-number', W, { DRN: drn, phone: '+264811112222' })).status).toBe(200);
+      }
+      const sixth = await post('/cb/customer/meters/link/by-number', W, { DRN: EXTRA[3], phone: '+264811112222' });
+      expect(sixth.status).toBe(409);
+      expect(sixth.body.code).toBe('ACCOUNT_METER_LIMIT');
+      // The meter-button flow and the admin link obey the same limit.
+      await expect(require('../../services/customerMeterService').link(wid, EXTRA[3], { via: 'admin' })).rejects.toMatchObject({ code: 'ACCOUNT_METER_LIMIT' });
+      expect((await get('/cb/customer/meters', W)).body.meterCount).toBe(5);
+      // Removing one frees a slot.
+      expect((await request(app).delete('/cb/customer/meters/' + EXTRA[2]).set('Authorization', 'Bearer ' + W)).status).toBe(200);
+      expect((await post('/cb/customer/meters/link/by-number', W, { DRN: EXTRA[3], phone: '+264811112222' })).status).toBe(200);
+      expect(await auditCount('METER_UNLINK', 1)).toBe(1);
+    });
+
+    test('each meter returns its own readings', async () => {
+      expect((await get('/cb/meterPower/getLastUpdate/' + EXTRA[0], W)).status).toBe(200);
+      const p = await get('/cb/meterPower/getLastUpdate/' + EXTRA[0], W);
+      expect(JSON.stringify(p.body)).toContain('444');
+    });
+
+    test('repeated wrong numbers are rate-limited', async () => {
+      customerControllers._resetByNumberLimiter();
+      let last;
+      for (let i = 0; i < 7; i++) last = await post('/cb/customer/meters/link/by-number', W, { DRN: C, phone: '081000000' + i });
+      expect(last.status).toBe(429);
+      customerControllers._resetByNumberLimiter();
+    });
+  });
+
   // ── Access control ───────────────────────────────────────────────────────
   describe('access control', () => {
     beforeAll(async () => {
@@ -347,6 +447,7 @@ d('multi-meter accounts and meter isolation (integration, isolated test DB)', ()
     });
 
     test('6. there is no customer-facing real-time channel to subscribe to; admin collections are refused', async () => {
+      const metersBefore = (await q('SELECT COUNT(*) AS n FROM MeterProfileReal'))[0].n;
       for (const [method, url] of [
         ['get', '/cb/meters-list'], ['get', '/systemUsers/getAll'], ['get', '/meterProfile/getAllReal'],
         ['delete', '/meterProfile/deleteAllReal'], ['post', '/meterPower/addRandomSampleData'],
@@ -355,7 +456,8 @@ d('multi-meter accounts and meter isolation (integration, isolated test DB)', ()
         const r = await request(app)[method](url).set('Authorization', 'Bearer ' + U);
         expect([url, r.status]).toEqual([url, 403]);
       }
-      expect((await q('SELECT COUNT(*) AS n FROM MeterProfileReal'))[0].n).toBe(3);
+      // Nothing was deleted by the refused admin calls.
+      expect((await q('SELECT COUNT(*) AS n FROM MeterProfileReal'))[0].n).toBe(metersBefore);
     });
 
     test('7. a meter token cannot use customer or admin endpoints', async () => {

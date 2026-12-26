@@ -296,7 +296,7 @@ exports.resetPassword = async function(req, res) {
 
 async function metersPayload(UserID) {
   var meters = await customerMeters.listForUser(UserID);
-  return { meterCount: meters.length, meters: meters };
+  return { meterCount: meters.length, maxMeters: customerMeters.MAX_METERS_PER_ACCOUNT, meters: meters };
 }
 
 exports.me = async function(req, res) {
@@ -349,6 +349,82 @@ exports.linkStatus = async function(req, res) {
     sendError(res, err, 'Failed to read validation status');
   }
 };
+
+// ── Add a meter with an authorised phone number (works while the meter is offline)
+//
+// Proof of possession without the meter-button round trip: the phone number
+// must be on the meter's authorised-numbers list (MeterAuthorizedNumbers,
+// the list the meter itself keeps for SMS commands; entered at the meter or
+// by staff). Failed attempts are rate-limited per account and audited, so the
+// list cannot be guessed. The per-account limit and duplicate handling are
+// enforced by customerMeters.link().
+var BY_NUMBER_MAX_FAILS = 6;
+var BY_NUMBER_WINDOW_MS = 30 * 60 * 1000;
+var byNumberFails = new Map();   // UserID -> [timestamps]
+
+function recentFails(userId) {
+  var now = Date.now();
+  var list = (byNumberFails.get(String(userId)) || []).filter(function(t) { return now - t < BY_NUMBER_WINDOW_MS; });
+  byNumberFails.set(String(userId), list);
+  return list;
+}
+
+// Namibian numbers as the meter stores them: "081 234 5678" -> "+264812345678".
+function normalizeAuthPhone(raw) {
+  var s = String(raw || '').replace(/[\s\-().]/g, '');
+  if (/^00\d+$/.test(s)) s = '+' + s.slice(2);
+  else if (/^0[6-9]\d{7,9}$/.test(s)) s = '+264' + s.slice(1);
+  else if (/^264\d{8,10}$/.test(s)) s = '+' + s;
+  return /^\+\d{9,15}$/.test(s) ? s : null;
+}
+
+exports.linkByNumber = async function(req, res) {
+  var DRN = req.body && req.body.DRN ? String(req.body.DRN).trim() : '';
+  var phone = normalizeAuthPhone(req.body && (req.body.phone || req.body.phoneNumber));
+  var ip = resolveClientIp(req), ua = req.headers['user-agent'];
+  try {
+    if (!customerMeters.DRN_RE.test(DRN)) {
+      return res.status(400).json({ error: 'Enter the 13-digit meter number.', code: 'INVALID_DRN' });
+    }
+    if (!phone) {
+      return res.status(400).json({ error: 'Enter the phone number authorised on the meter, e.g. 081 234 5678.', code: 'INVALID_PHONE' });
+    }
+    if (await customerMeters.isAuthorized(req.user.UserID, DRN)) {
+      return res.status(200).json(Object.assign({ linked: false, alreadyLinked: true, drn: DRN }, await metersPayload(req.user.UserID)));
+    }
+    if (recentFails(req.user.UserID).length >= BY_NUMBER_MAX_FAILS) {
+      return res.status(429).json({ error: 'Too many attempts. Try again in 30 minutes.', code: 'TOO_MANY_ATTEMPTS' });
+    }
+    var retired = await require('../lib/drnAliases').retiredTarget(DRN).catch(function() { return null; });
+    var exists = !retired && await customerMeters.meterExists(DRN);
+    var numbers = exists ? await new Promise(function(resolve, reject) {
+      require('../config/db').query('SELECT phone_number FROM MeterAuthorizedNumbers WHERE drn = ?', [DRN],
+        function(e, rows) { if (e && e.code === 'ER_NO_SUCH_TABLE') resolve([]); else if (e) reject(e); else resolve(rows || []); });
+    }) : [];
+    var authorised = numbers.some(function(n) { return normalizeAuthPhone(n.phone_number) === phone; });
+    if (!exists || !authorised) {
+      // One answer for "no such meter" and "number not authorised", so the
+      // endpoint cannot be used to discover meters or numbers.
+      recentFails(req.user.UserID).push(Date.now());
+      customerService.logPlatformAudit('Customer meter link refused for ' + DRN, 'METER_LINK_FAILED',
+        (exists ? 'phone not authorised on meter' : (retired ? 'retired DRN' : 'meter not registered')) + ' via=auth_number',
+        req.user.Email, req.user.UserID, ip, null, ua);
+      return res.status(403).json({
+        error: 'That phone number is not authorised on this meter. Add it to the meter\'s authorised numbers first, then try again.',
+        code: 'AUTH_NUMBER_MISMATCH'
+      });
+    }
+    var r = await customerMeters.link(req.user.UserID, DRN, { via: 'auth_number', actor: 'self', nickname: req.body.nickname });
+    customerService.logPlatformAudit('Customer linked meter ' + DRN, 'METER_LINK', 'role=' + r.role + ' via=auth_number',
+      req.user.Email, req.user.UserID, ip, null, ua);
+    res.json(Object.assign({ linked: true, alreadyLinked: r.alreadyLinked, role: r.role, drn: DRN }, await metersPayload(req.user.UserID)));
+  } catch (err) {
+    if (!err.status) console.error('[linkByNumber]', err.message);
+    sendError(res, err, 'Failed to add meter');
+  }
+};
+exports._normalizeAuthPhone = normalizeAuthPhone;
+exports._resetByNumberLimiter = function() { byNumberFails.clear(); };
 
 // Step 2: after the meter confirmed, attach it to the account.
 exports.linkComplete = async function(req, res) {

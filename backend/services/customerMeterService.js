@@ -17,6 +17,8 @@
 
 var db = require('../config/db');
 var MAX_USERS_PER_METER = require('../migrations/20261029_customer_meters').MAX_USERS_PER_METER;
+// One account may hold at most this many active meters (customer request 2026-12-27).
+var MAX_METERS_PER_ACCOUNT = 5;
 
 var DRN_RE = /^\d{13}$/;
 
@@ -131,6 +133,12 @@ async function link(userId, drn, opts) {
     if (mine && mine.status === 'active') {
       return { created: false, reactivated: false, alreadyLinked: true, role: mine.role };
     }
+    // Per-account limit: count this account's other active meters. Lock them
+    // too so two concurrent adds cannot both pass the check.
+    var mineActive = await tx("SELECT DRN FROM CustomerMeters WHERE UserID = ? AND status = 'active' AND DRN <> ? FOR UPDATE", [userId, drn]);
+    if (mineActive.length >= MAX_METERS_PER_ACCOUNT) {
+      throw httpError(409, 'An account can have at most ' + MAX_METERS_PER_ACCOUNT + ' meters. Remove one before adding another.', 'ACCOUNT_METER_LIMIT');
+    }
     if (activeOthers.length >= MAX_USERS_PER_METER) {
       throw httpError(409, 'This meter already has the maximum of ' + MAX_USERS_PER_METER + ' accounts', 'METER_FULL');
     }
@@ -228,6 +236,7 @@ function withTransaction(fn) {
 module.exports = {
   DRN_RE: DRN_RE,
   MAX_USERS_PER_METER: MAX_USERS_PER_METER,
+  MAX_METERS_PER_ACCOUNT: MAX_METERS_PER_ACCOUNT,
   authorizedDrns: authorizedDrns,
   isAuthorized: isAuthorized,
   listForUser: listForUser,
