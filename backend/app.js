@@ -142,6 +142,10 @@ if (process.env.RUN_MIGRATIONS_ON_START !== 'false') {
     .catch(function(e) { console.error('[migrate:customer_meters] FAILED:', e.message); });
 }
 
+// Smart geyser reminders (low credit, hot water, bedtime) for manual-mode geysers.
+// GEYSER_NUDGES=off disables them; not started under jest.
+if (!process.env.JEST_WORKER_ID) require('./services/geyserNudgeService').start();
+
 // Initialize MQTT handler (subscribes to meter telemetry topics)
 const mqttHandler = require('./services/mqttHandler');
 mqttHandler.init();
