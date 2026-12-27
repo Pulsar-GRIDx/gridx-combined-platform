@@ -1,6 +1,6 @@
 // Pure rule tests for services/geyserNudgeService.decide (no database).
 jest.mock('../../config/db', () => ({ query: jest.fn() }));
-const { decide } = require('../../services/geyserNudgeService');
+const { decide, autoOffNotice } = require('../../services/geyserNudgeService');
 
 const at = (h, m) => new Date(2026, 11, 27, h, m, 0);           // local time
 const MIN = 60000;
@@ -60,5 +60,14 @@ describe('geyser reminders', () => {
     expect(a.find((n) => n.kind === 'low_credit').sourceEventId).toBe(b.find((n) => n.kind === 'low_credit').sourceEventId);
     const c = decide(meter(later, { stateAtMs: later.getTime(), onSinceMs: later.getTime() - 95 * MIN }), later);
     expect(c[0].sourceEventId).not.toBe(a.find((n) => n.kind === 'hot_water').sourceEventId);
+  });
+
+  test('meter cut-off event becomes a clear notice, once per event', () => {
+    const n = autoOffNotice('0260129999363', { id: 77, detail: 'credit 1.94 kWh below 2.0 kWh: geyser switched OFF to save units' });
+    expect(n.title).toBe('Geyser switched off to save your units');
+    expect(n.body).toContain('below 2.0 kWh (1.9 kWh left)');
+    expect(n.sourceEventId).toBe('geyser_auto_off:0260129999363:77');
+    expect(n.meta).toEqual({ drn: '0260129999363', kind: 'auto_off', eventId: 77 });
+    expect(autoOffNotice('0260129999363', { id: 78, detail: 'odd' }).body).toContain('below the low-credit level');
   });
 });

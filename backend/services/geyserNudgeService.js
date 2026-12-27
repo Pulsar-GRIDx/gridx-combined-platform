@@ -12,6 +12,10 @@
  *   still_on       still ON after STILL_ON_MIN.
  *   bedtime        still ON in manual mode at BEDTIME_HOUR: "turn off until
  *                  the morning?"
+ *   auto_off       split meters: the Indoor Unit itself switched the geyser
+ *                  OFF because credit fell below its cut-off (IN-2.9.7,
+ *                  default 2 kWh) and reported a 'geyser_auto_off' event:
+ *                  tell the customer why (category geyser_auto_off).
  *
  * Notifications go into the existing per-user inbox (UserNotifications, see
  * userNotificationService) with category 'geyser_state' and meta
@@ -162,6 +166,27 @@ async function meterState(drn) {
   return s;
 }
 
+/** Customer message for an Indoor Unit 'geyser_auto_off' event (pure, tested). */
+function autoOffNotice(drn, ev) {
+  const m = /credit ([\d.]+) kWh below ([\d.]+) kWh/.exec(ev.detail || '');
+  const left = m ? ' (' + Number(m[1]).toFixed(1) + ' kWh left)' : '';
+  const below = m ? Number(m[2]).toFixed(1) + ' kWh' : 'the low-credit level';
+  return {
+    title: 'Geyser switched off to save your units',
+    body: 'Your credit dropped below ' + below + left + ', so the meter turned the geyser off to keep your lights and fridge ' +
+      'running. Top up to use the geyser again, or switch it on yourself on the meter or in the app.',
+    sourceEventId: 'geyser_auto_off:' + drn + ':' + ev.id,
+    meta: { drn: drn, kind: 'auto_off', eventId: ev.id },
+  };
+}
+
+// Recent cut-offs reported by Indoor Units (MeterSplitEvents); each event notified once.
+async function autoOffEvents(drns) {
+  if (!drns.length) return [];
+  return q("SELECT id, DRN, detail FROM MeterSplitEvents WHERE event_type = 'geyser_auto_off' AND created_at > NOW() - INTERVAL 1 HOUR AND DRN IN (" +
+    drns.map(() => '?').join(',') + ')', drns).catch(() => []);
+}
+
 let running = false;
 async function runOnce(now) {
   if (running) return { skipped: true };
@@ -181,6 +206,11 @@ async function runOnce(now) {
         console.error('[geyser-nudge] %s: %s', DRN, e.message);
       }
     }
+    for (const ev of await autoOffEvents(drns.map((d) => d.DRN))) {
+      const n = autoOffNotice(ev.DRN, ev);
+      const r = await userNotifications.notifyMeterOwners(ev.DRN, { category: 'geyser_auto_off', title: n.title, body: n.body, sourceEventId: n.sourceEventId, meta: n.meta });
+      sent += r.created;
+    }
   } finally {
     running = false;
   }
@@ -195,4 +225,4 @@ function start() {
   console.log('[geyser-nudge] reminders every %d min (manual-mode geysers only)', INTERVAL_MS / 60000);
 }
 
-module.exports = { decide, runOnce, start, LOW_KWH, CRITICAL_KWH, HOT_MIN, STILL_ON_MIN, BEDTIME_HOUR };
+module.exports = { decide, autoOffNotice, runOnce, start, LOW_KWH, CRITICAL_KWH, HOT_MIN, STILL_ON_MIN, BEDTIME_HOUR };
