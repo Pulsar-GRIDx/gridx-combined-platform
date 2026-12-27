@@ -1,6 +1,6 @@
 // Pure rule tests for services/geyserNudgeService.decide (no database).
 jest.mock('../../config/db', () => ({ query: jest.fn() }));
-const { decide, autoOffNotice } = require('../../services/geyserNudgeService');
+const { decide, decideCutoff, autoOffNotice } = require('../../services/geyserNudgeService');
 
 const at = (h, m) => new Date(2026, 11, 27, h, m, 0);           // local time
 const MIN = 60000;
@@ -69,5 +69,30 @@ describe('geyser reminders', () => {
     expect(n.sourceEventId).toBe('geyser_auto_off:0260129999363:77');
     expect(n.meta).toEqual({ drn: '0260129999363', kind: 'auto_off', eventId: 77 });
     expect(autoOffNotice('0260129999363', { id: 78, detail: 'odd' }).body).toContain('below the low-credit level');
+  });
+
+  describe('standard-meter 2 kWh cut-off', () => {
+    const now = at(14, 0), t = now.getTime();
+    const std = (over) => Object.assign({ geyserOn: true, stateAtMs: t - 3 * MIN, creditKwh: 1.8, creditAtMs: t - 10 * MIN,
+      lastCutAtMs: null, lastUserOnAtMs: null }, over || {});
+
+    test('cuts off below 2 kWh with current readings', () => {
+      expect(decideCutoff(std(), now)).toEqual({ cut: true, why: 'credit 1.80 kWh below 2.0 kWh' });
+    });
+    test('never acts on old or missing readings, or above the cut-off', () => {
+      expect(decideCutoff(std({ geyserOn: false }), now).cut).toBe(false);
+      expect(decideCutoff(std({ stateAtMs: t - 40 * MIN }), now).cut).toBe(false);
+      expect(decideCutoff(std({ creditAtMs: t - 2 * 3600 * 1000 }), now).cut).toBe(false);
+      expect(decideCutoff(std({ creditKwh: null }), now).cut).toBe(false);
+      expect(decideCutoff(std({ creditKwh: 2.0 }), now).cut).toBe(false);
+    });
+    test('at most one cut-off per 30 min; a customer ON after it is respected', () => {
+      expect(decideCutoff(std({ lastCutAtMs: t - 10 * MIN }), now).cut).toBe(false);
+      expect(decideCutoff(std({ lastCutAtMs: t - 60 * MIN }), now).cut).toBe(true);           // came back on (schedule): cut again
+      expect(decideCutoff(std({ lastCutAtMs: t - 60 * MIN, lastUserOnAtMs: t - 40 * MIN }), now))
+        .toEqual({ cut: false, why: 'customer switched it on after the cut-off' });
+      expect(decideCutoff(std({ lastCutAtMs: t - 60 * MIN, lastUserOnAtMs: t - 90 * MIN }), now).cut).toBe(true);   // ON was before the cut
+      expect(decideCutoff(std({ lastUserOnAtMs: t - 13 * 3600 * 1000 }), now).cut).toBe(true);  // override expires
+    });
   });
 });
