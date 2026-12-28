@@ -3,6 +3,7 @@
 //   hardware (Indoor Unit over GPRS, meter token as for every */MeterLog route)
 //     POST /meterSplitStatus/MeterLog/:id          report (docs/split-meter-api.md); the reply
 //                                                  carries a queued firmware update ("ota")
+//     POST /meterSplitStatus/Cmd/:id               geyser commands from the app (verified meter only)
 //     POST /meterSplitStatus/OtaChunk/:id          4 KB of a firmware image (verified meter only)
 //
 //   platform (/cb, authenticateToken)
@@ -23,6 +24,7 @@ const express = require('express');
 const drnAliases = require('../lib/drnAliases');
 const svc = require('./splitMeterService');
 const ota = require('./splitOtaService');
+const geyserCmd = require('./splitGeyserService');
 const authMeter = require('../hardware/middleware/meterAuth');
 const tokens = require('../middleware/tokens');
 
@@ -51,6 +53,16 @@ hardware.post('/MeterLog/:id', authMeter, async (req, res) => {
     const out = { ok: 1, t: Math.floor(Date.now() / 1000), verified: req.meterAuth === true, created: r.created, readings: r.readings.length };
     if (offer) out.ota = offer;                                           // last key: the meter reads it from a 700-byte buffer
     res.json(out);
+  } catch (e) { fail(res, e); }
+});
+// IN-2.9.9: the Indoor Unit asks for the customer's geyser commands every ~20 s
+hardware.post('/Cmd/:id', authMeter, async (req, res) => {
+  if (req.meterAuth !== true) return res.status(401).json({ err: 535, error: 'geyser commands only for a verified meter token' });
+  try {
+    const drn = String(req.params.id);
+    if (await drnAliases.refuseRetired(res, drn, 'split command poll')) return;
+    await geyserCmd.acknowledge(drn, req.body || {});
+    res.json(Object.assign({ ok: 1, t: Math.floor(Date.now() / 1000) }, await geyserCmd.forMeter(drn)));
   } catch (e) { fail(res, e); }
 });
 hardware.post('/OtaChunk/:id', authMeter, async (req, res) => {

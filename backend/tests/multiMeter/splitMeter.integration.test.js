@@ -71,6 +71,8 @@ d('split meter', () => {
       'mains_control INT, date_time DATETIME DEFAULT CURRENT_TIMESTAMP)');
     await raw(root, 'CREATE TABLE MeterCellularNetworkProperties (id INT AUTO_INCREMENT PRIMARY KEY, DRN VARCHAR(20), signal_strength VARCHAR(10), ' +
       'service_provider VARCHAR(40), sim_phone_number VARCHAR(20), IMEU VARCHAR(20), record_time BIGINT, date_time DATETIME DEFAULT CURRENT_TIMESTAMP)');
+    await raw(root, 'CREATE TABLE MeterHeaterControlTable (id INT AUTO_INCREMENT PRIMARY KEY, DRN VARCHAR(50), user VARCHAR(50), state VARCHAR(50), ' +
+      'processed VARCHAR(50), reason VARCHAR(50), date_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP, LowEnergyUnits INT, Source VARCHAR(45))');
     for (const [drn, name] of [[SPLIT, 'Engineering'], [OTHER, 'Neighbour']]) {
       await raw(root, 'INSERT INTO MeterProfileReal (DRN, Name, Surname, City, StreetName, HouseNumber) VALUES (?, ?, ?, ?, ?, ?)', [drn, name, 'Test', 'Windhoek', 'Main St', '1']);
     }
@@ -253,6 +255,55 @@ d('split meter', () => {
     svc._resetRateLimit();
     await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ geyser: { on: 0, ctl: 0 } }));
     expect((await sum()).on).toBe(false);
+  });
+
+  test('geyser commands reach the split meter over its GPRS command poll (it has no MQTT)', async () => {
+    const poll = (body, token = meterToken) => post('/meterSplitStatus/Cmd/' + SPLIT, token, body || { ack: 0, gv: 0 });
+    // only a verified meter token gets commands
+    expect((await poll({ ack: 0 }, null)).status).toBe(401);
+
+    // customer switches the geyser ON in the app
+    const on = await post('/cb/geyser/control/' + SPLIT, customerToken, { action: 'on' });
+    expect(on.status).toBe(200);
+    let r = await poll();
+    expect(r.status).toBe(200);
+    expect(r.body.gc).toMatchObject({ on: 1 });
+    expect(r.body.gm).toMatchObject({ m: 'manual' });
+    const id = r.body.gc.id, gv = r.body.gm.v;
+    // the meter applied it (relay in DRY-RUN): acknowledged, logged, not sent again
+    r = await poll({ ack: id, gv, gey: { on: 0, ctl: 1, live: 0, m: 'MANUAL' } });
+    expect(r.body.gc).toBeUndefined();
+    expect((await q('SELECT processed FROM MeterHeaterControlTable WHERE id = ?', [id]))[0].processed).toBe('1');
+    const ev = await q("SELECT detail FROM MeterSplitEvents WHERE DRN = ? AND event_type = 'command' ORDER BY id DESC LIMIT 1", [SPLIT]);
+    expect(ev[0].detail).toMatch(/applied by the meter \(relay in DRY-RUN/);
+
+    // the app reads what the meter reported, never the command
+    svc._resetRateLimit();
+    await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ geyser: { on: 0, ctl: 1, live: 0, m: 'MANUAL', t: 0 } }));
+    const lc = (await get('/meterLoadControl/getLastUpdate/' + SPLIT, customerToken)).body;
+    expect(lc).toMatchObject({ meterClass: 'SPLIT', geyser_state: 0, geyser_control: 1, geyser_live: 0, geyser_mode: 'manual' });
+    const st = (await get('/cb/geyser/status/' + SPLIT, customerToken)).body;
+    expect(st).toMatchObject({ meterClass: 'SPLIT', geyser_state: 0, geyser_control: 1, geyser_live: 0 });
+
+    // an old command is never replayed (customer has moved on): closed, not sent
+    await q("INSERT INTO MeterHeaterControlTable (DRN, user, state, processed, reason, date_time) VALUES (?, 'x', '1', '0', 'old', NOW() - INTERVAL 20 MINUTE)", [SPLIT]);
+    r = await poll({ ack: id, gv });
+    expect(r.body.gc).toBeUndefined();
+    expect((await q("SELECT processed FROM MeterHeaterControlTable WHERE reason = 'old'"))[0].processed).toBe('2');
+
+    // timer: remaining seconds, and a new version
+    expect((await post('/cb/geyser/timer/' + SPLIT, customerToken, { action: 'start', hours: 1, minutes: 0 })).status).toBe(200);
+    r = await poll({ ack: id, gv });
+    expect(r.body.gm.m).toBe('timer');
+    expect(r.body.gm.rem).toBeGreaterThan(3590);
+    expect(r.body.gm.v).not.toBe(gv);
+    expect(r.body.gc).toBeUndefined();                    // a manual command never overrides the timer
+
+    // schedule: app days [Mon..Sun] become the Indoor mask (bit0 = Sunday)
+    expect((await post('/cb/geyser/schedules/' + SPLIT, customerToken,
+      { start_hour: 5, start_minute: 0, end_hour: 6, end_minute: 30, days: [1, 0, 1, 0, 0, 0, 1] })).status).toBe(200);
+    r = await poll({ ack: id, gv: 0 });
+    expect(r.body.gm).toMatchObject({ m: 'schedule', s: '11,300,390' });   // Mon 2 + Wed 8 + Sun 1
   });
 
   test('customer meter list carries the meter class', async () => {

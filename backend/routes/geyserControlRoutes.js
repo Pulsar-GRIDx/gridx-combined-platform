@@ -238,6 +238,20 @@ router.get('/geyser/status/:drn', authenticateToken, async (req, res) => {
       console.error('[GeyserControl] duration computation error:', e.message);
     }
 
+    // split meter: geyser from the Indoor Unit's report (it has no MQTT state rows)
+    let split = null;
+    try { split = await require('../splitMeter/splitMeterService').splitGeyserRow(drn); } catch (e) { split = null; }
+    if (split) {
+      return res.json({
+        success: true, drn, meterClass: 'SPLIT',
+        geyser_state: split.geyser_state, geyser_control: split.geyser_control, geyser_live: split.geyser_live,
+        mains_state: loadState ? loadState.mains_state : null, last_report: split.date_time,
+        on_minutes_today: null, currently_on_since: split.geyser_state === 1 ? split.state_since : null,
+        config: { mode: config.mode, timer_hours: config.timer_hours, timer_minutes: config.timer_minutes,
+          timer_active: config.timer_active, timer_started_at: config.timer_started_at, geyser_state: config.geyser_state, updated_at: config.updated_at },
+      });
+    }
+
     res.json({
       success: true,
       drn,

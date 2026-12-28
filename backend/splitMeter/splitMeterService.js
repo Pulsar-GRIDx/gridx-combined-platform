@@ -305,6 +305,32 @@ async function geyserSummary(drn, g) {
   return { on: g.on, controlled: g.controlled, since: since };
 }
 
+// The geyser of a split meter in the shape of a MeterLoadControl row, from its last
+// status report (split meters do not write the MQTT state tables). null for any
+// other meter, or when the Indoor Unit did not report the geyser.
+//   geyser_state    relay ON (commanded AND the output is live)
+//   geyser_control  commanded state
+//   geyser_live     1 = relay output enabled, 0 = DRY-RUN (commanded only), null = firmware before IN-2.9.9
+//   state_since     time of the last recorded switch into the current state, or null (never guessed)
+async function splitGeyserRow(drn) {
+  let row;
+  try { row = (await q('SELECT meter_class, last_report_json, indoor_last_seen FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0]; }
+  catch (e) { if (e.code !== 'ER_NO_SUCH_TABLE') console.error('[split-meter] geyser row:', e.message); return null; }
+  if (!row || row.meter_class !== 'SPLIT') return null;
+  const g = geyserFrom(row.last_report_json);
+  if (!g || g.on === null) return null;
+  let raw = {};
+  try { raw = (JSON.parse(row.last_report_json) || {}).geyser || {}; } catch (e) { raw = {}; }
+  const sum = await geyserSummary(drn, g);
+  const n = (v) => (v === undefined || v === null ? null : (Number(v) ? 1 : 0));
+  return {
+    DRN: drn, meterClass: 'SPLIT',
+    geyser_state: g.on ? 1 : 0, geyser_control: g.controlled ? 1 : 0,
+    geyser_live: n(raw.live), geyser_mode: raw.m ? String(raw.m).toLowerCase() : null, timer_active: n(raw.t),
+    date_time: row.indoor_last_seen, state_since: sum ? sum.since : null,
+  };
+}
+
 async function getSummary(drn) {
   const row = (await q('SELECT * FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0];
   if (!row) return { drn: drn, meterClass: 'STANDARD' };
@@ -446,5 +472,5 @@ async function classMap(drns) {
   return m;
 }
 
-module.exports = { ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, connectivity, mapMarkers, decorateMapRows, DRN_RE, INDOOR_ONLINE_S,
+module.exports = { splitGeyserRow, ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, connectivity, mapMarkers, decorateMapRows, DRN_RE, INDOOR_ONLINE_S,
   _resetRateLimit: () => lastIngest.clear() };

@@ -98,7 +98,14 @@ router.get("/getMeterByDRN/:id", auth, function (req, res) {
 });
 
 router.get("/getLastUpdate/:id", auth, function (req, res) {
-  meter.getLastUpdate(req.params.id, (err, data) => {
+  meter.getLastUpdate(req.params.id, async (err, data) => {
+    // split meter: the geyser comes from the Indoor Unit's own report, not the MQTT table
+    if (!err) {
+      try {
+        const g = await require("../splitMeter/splitMeterService").splitGeyserRow(String(req.params.id));
+        if (g) data = Object.assign({}, data || {}, g);
+      } catch (e) { console.error("[split-meter] load control:", e.message); }
+    }
     if (err) {
       if (err.kind === "not_found") {
         res.status(404).send({

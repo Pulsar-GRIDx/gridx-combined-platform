@@ -33,7 +33,14 @@ router.get("/getMeterByDRN/:id", auth, function (req, res) {
 });
 
 router.get("/getLastUpdate/:id", auth, function (req, res) {
-  meter.getLastUpdate(req.params.id, (err, data) => {
+  meter.getLastUpdate(req.params.id, async (err, data) => {
+    // split meter: last recorded geyser switch (state + when); never invented
+    if (!err) {
+      try {
+        const g = await require("../../splitMeter/splitMeterService").splitGeyserRow(String(req.params.id));
+        if (g) data = g.state_since ? { DRN: g.DRN, state: String(g.geyser_state), date_time: g.state_since, meterClass: "SPLIT" } : null;
+      } catch (e) { console.error("[split-meter] heater state:", e.message); }
+    }
     if (err) {
       if (err.kind === "not_found") {
         res.status(404).send({
