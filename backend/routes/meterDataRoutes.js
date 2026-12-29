@@ -9,6 +9,12 @@ const db = require('../config/db');
 const { authenticateToken } = require('../admin/authMiddllware');
 const mqttHandler = require('../services/mqttHandler');
 
+// Split meters (Indoor ESP32 over GPRS + Outdoor over PLC) never write the MQTT
+// tables below; their live values come from the Indoor Unit's own report.
+// The customer app reaches these paths under /cb, so the split handling must be
+// here as well as in hardware/*Routes.js.
+const splitSvc = () => require('../splitMeter/splitMeterService');
+
 // Helper: run a query and return first row
 function queryOne(sql, params) {
   return new Promise((resolve, reject) => {
@@ -33,6 +39,9 @@ function queryAll(sql, params) {
 // GET /meterPower/getLastUpdate/:id
 router.get('/meterPower/getLastUpdate/:id', authenticateToken, async (req, res) => {
   try {
+    const sp = await splitSvc().splitPowerRow(String(req.params.id)).catch((e) => { console.error('[split-meter] power:', e.message); return null; });
+    if (sp && sp.none) return res.status(404).json({ message: "No current load measurement from the split meter's Outdoor Unit" });
+    if (sp) return res.json(sp);
     const row = await queryOne(
       `SELECT * FROM MeteringPower WHERE DRN = ? ORDER BY date_time DESC LIMIT 1`,
       [req.params.id]
@@ -144,6 +153,9 @@ router.get('/meterLoadControl/getLastUpdate/:id', authenticateToken, async (req,
       `SELECT * FROM MeterLoadControl WHERE DRN = ? ORDER BY date_time DESC LIMIT 1`,
       [req.params.id]
     );
+    // split meter: the geyser comes from the Indoor Unit's own report
+    const g = await splitSvc().splitGeyserRow(String(req.params.id)).catch((e) => { console.error('[split-meter] load control:', e.message); return null; });
+    if (g) return res.json(Object.assign({}, row || {}, g));
     if (!row) return res.status(404).json({ message: 'No load control data found' });
     res.json(row);
   } catch (err) {
@@ -245,6 +257,11 @@ router.get('/meterMainsState/getLastUpdate/:id', authenticateToken, async (req, 
 // ─── HEATER STATE (read-only feedback) ───────────────────
 router.get('/meterHeaterState/getLastUpdate/:id', authenticateToken, async (req, res) => {
   try {
+    // split meter: last recorded geyser switch (state + when); never invented
+    const g = await splitSvc().splitGeyserRow(String(req.params.id)).catch((e) => { console.error('[split-meter] heater state:', e.message); return null; });
+    if (g) return res.json(g.state_since
+      ? { DRN: g.DRN, state: String(g.geyser_state), date_time: g.state_since, meterClass: 'SPLIT' }
+      : { DRN: g.DRN, state: null, meterClass: 'SPLIT' });
     const row = await queryOne(
       `SELECT * FROM MeterHeaterStateTable WHERE DRN = ? ORDER BY date_time DESC LIMIT 1`,
       [req.params.id]

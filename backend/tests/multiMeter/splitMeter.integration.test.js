@@ -314,11 +314,22 @@ d('split meter', () => {
     expect(r.body).toMatchObject({ meterClass: 'SPLIT', source: 'PLC', active_power: 1757, voltage: 229.8, current: 8.07 });
     expect(r.body.frequency).toBeUndefined();
     expect(r.body.temperature).toBeUndefined();
+    // the customer app calls the /cb paths (routes/meterDataRoutes.js): same answer there
+    r = await get('/cb/meterPower/getLastUpdate/' + SPLIT, customerToken);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ meterClass: 'SPLIT', source: 'PLC', active_power: 1757 });
+    const lc = await get('/cb/meterLoadControl/getLastUpdate/' + SPLIT, customerToken);
+    expect(lc.status).toBe(200);
+    expect(lc.body).toMatchObject({ meterClass: 'SPLIT' });
+    expect(lc.body.geyser_state).toBeDefined();
+    const hs = await get('/cb/meterHeaterState/getLastUpdate/' + SPLIT, customerToken);
+    expect(hs.body).toMatchObject({ meterClass: 'SPLIT' });
     // link down: no measurement, so no load (not zero, not the last value)
     svc._resetRateLimit();
     await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ out: { src: 'NONE' }, plc: { st: 'SEARCHING', ses: 0, tx: 1, com: 1, n: 3, loss: 1, rx: -1 } }));
     r = await get('/meterPower/getLastUpdate/' + SPLIT, customerToken);
     expect(r.status).toBe(404);
+    expect((await get('/cb/meterPower/getLastUpdate/' + SPLIT, customerToken)).status).toBe(404);
     // measurement older than 31 min: not current
     svc._resetRateLimit();
     await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ out: Object.assign(report().out, { age: 4000 }) }));
