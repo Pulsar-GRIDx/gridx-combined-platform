@@ -43,7 +43,7 @@ async function pendingManual(drn, mode) {
   const fresh = Date.now() - new Date(latest.date_time).getTime() <= COMMAND_TTL_MIN * 60000;
   // superseded or stale commands are closed so they can never be replayed later
   const close = rows.filter((r) => r !== latest || !fresh || mode !== 'manual').map((r) => r.id);
-  if (close.length) await q("UPDATE MeterHeaterControlTable SET processed = '2' WHERE DRN = ? AND processed = '0' AND id IN (?)", [drn, close]);
+  if (close.length) await q("UPDATE MeterHeaterControlTable SET processed = '2', date_time = date_time WHERE DRN = ? AND processed = '0' AND id IN (?)", [drn, close]);
   if (!fresh || mode !== 'manual') return null;
   return { id: latest.id, on: String(latest.state) === '1' ? 1 : 0 };
 }
@@ -85,7 +85,7 @@ async function forMeter(drn) {
 async function acknowledge(drn, body) {
   const ack = parseInt(body && body.ack, 10);
   if (ack > 0) {
-    const r = await q("UPDATE MeterHeaterControlTable SET processed = '1' WHERE DRN = ? AND id = ? AND processed = '0'", [drn, ack]);
+    const r = await q("UPDATE MeterHeaterControlTable SET processed = '1', date_time = date_time WHERE DRN = ? AND id = ? AND processed = '0'", [drn, ack]);
     if (r && r.affectedRows) {
       const g = (body && body.gey) || {};
       await q("INSERT INTO MeterSplitEvents (DRN, event_type, detail, source) VALUES (?, 'command', ?, 'meter')",
