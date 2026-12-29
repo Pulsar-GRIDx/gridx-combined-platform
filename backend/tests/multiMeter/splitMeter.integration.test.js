@@ -306,6 +306,25 @@ d('split meter', () => {
     expect(r.body.gm).toMatchObject({ m: 'schedule', s: '11,300,390' });   // Mon 2 + Wed 8 + Sun 1
   });
 
+  test("the app's Current Load for a split meter is the Outdoor Unit's PLC measurement, never invented", async () => {
+    svc._resetRateLimit();
+    expect((await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report())).status).toBe(200);
+    let r = await get('/meterPower/getLastUpdate/' + SPLIT, customerToken);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ meterClass: 'SPLIT', source: 'PLC', active_power: 1757, voltage: 229.8, current: 8.07 });
+    expect(r.body.frequency).toBeUndefined();
+    expect(r.body.temperature).toBeUndefined();
+    // link down: no measurement, so no load (not zero, not the last value)
+    svc._resetRateLimit();
+    await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ out: { src: 'NONE' }, plc: { st: 'SEARCHING', ses: 0, tx: 1, com: 1, n: 3, loss: 1, rx: -1 } }));
+    r = await get('/meterPower/getLastUpdate/' + SPLIT, customerToken);
+    expect(r.status).toBe(404);
+    // measurement older than 31 min: not current
+    svc._resetRateLimit();
+    await post('/meterSplitStatus/MeterLog/' + SPLIT, meterToken, report({ out: Object.assign(report().out, { age: 4000 }) }));
+    expect((await get('/meterPower/getLastUpdate/' + SPLIT, customerToken)).status).toBe(404);
+  });
+
   test('customer meter list carries the meter class', async () => {
     const r = await get('/cb/customer/meters', customerToken);
     expect(r.status).toBe(200);

@@ -202,7 +202,14 @@ router.get('/getByDRNAndDate/:year/:month/:day/:DRN', (req, res) => {
   });
 });
 
-router.get("/getLastUpdate/:id", auth, function (req, res) {
+router.get("/getLastUpdate/:id", auth, async function (req, res) {
+  // split meter: the load comes from the Outdoor Unit's measurement in the Indoor
+  // Unit's report (MeteringPower is not written for split meters)
+  try {
+    const sp = await require("../splitMeter/splitMeterService").splitPowerRow(String(req.params.id));
+    if (sp && sp.none) return res.status(404).send({ message: "No current load measurement from the split meter's Outdoor Unit." });
+    if (sp) return res.send(sp);
+  } catch (e) { console.error("[split-meter] power:", e.message); }
   meter.getLastUpdate(req.params.id, (err, data) => {
     if (err) {
       if (err.kind === "not_found") {

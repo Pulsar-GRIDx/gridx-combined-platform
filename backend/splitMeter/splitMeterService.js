@@ -331,6 +331,30 @@ async function splitGeyserRow(drn) {
   };
 }
 
+// The app's "Current Load" for a split meter: the Outdoor Unit's own measurement
+// as last relayed by the Indoor Unit over PLC. MeteringPower is never written for
+// split meters (no reactive power, temperature or frequency), so without this the
+// app always showed "--". Only real values: reactive/apparent power, temperature
+// and frequency are left out rather than filled with zeros, and nothing is
+// returned when the last report carried no PLC measurement.
+async function splitPowerRow(drn) {
+  let row;
+  try { row = (await q('SELECT meter_class, outdoor_data_source, outdoor_last_report, voltage, current_a, power_w FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0]; }
+  catch (e) { if (e.code !== 'ER_NO_SUCH_TABLE') console.error('[split-meter] power row:', e.message); return null; }
+  if (!row || row.meter_class !== 'SPLIT') return null;
+  if (row.outdoor_data_source !== 'PLC' || row.power_w === null || row.power_w === undefined) return { DRN: drn, meterClass: 'SPLIT', none: true };
+  const at = row.outdoor_last_report ? new Date(row.outdoor_last_report) : null;
+  // older than the app's 31-min "online" rule: not a current load
+  if (!at || Date.now() - at.getTime() > 31 * 60 * 1000) return { DRN: drn, meterClass: 'SPLIT', none: true };
+  return {
+    DRN: drn, meterClass: 'SPLIT', source: 'PLC',
+    voltage: row.voltage === null ? null : Number(row.voltage),
+    current: row.current_a === null ? null : Number(row.current_a),
+    active_power: Number(row.power_w),
+    date_time: at, record_time: at ? Math.floor(at.getTime() / 1000) : null,
+  };
+}
+
 async function getSummary(drn) {
   const row = (await q('SELECT * FROM MeterSplitStatus WHERE DRN = ?', [drn]))[0];
   if (!row) return { drn: drn, meterClass: 'STANDARD' };
@@ -472,5 +496,5 @@ async function classMap(drns) {
   return m;
 }
 
-module.exports = { splitGeyserRow, ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, connectivity, mapMarkers, decorateMapRows, DRN_RE, INDOOR_ONLINE_S,
+module.exports = { splitGeyserRow, splitPowerRow, ingestReport, getDetail, getSummary, list, events, classify, classMap, decorateList, normalise, view, connectivity, mapMarkers, decorateMapRows, DRN_RE, INDOOR_ONLINE_S,
   _resetRateLimit: () => lastIngest.clear() };
